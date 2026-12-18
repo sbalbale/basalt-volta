@@ -27,6 +27,7 @@
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "hc_fp8_mix_internal.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -256,6 +257,29 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bo
     }
 }
 
+#ifdef BASALT_VOLTA
+// basalt-volta: no TMA (down_small), so a window wider than the stream route runs as stream-route slices in order.  A
+// token's bits do not depend on its window (see the header), so this is the same result.
+void launch_stream_slices(const Read& r0, Mode mode, Scratch s, cudaStream_t stream) {
+    constexpr int H = G::kWidth, W = 4 * H;
+    const int m = r0.in.columns;
+    for (int t0 = 0; t0 < m; t0 += kStreamColumns) {
+        Read r = r0;
+        r.in.columns = std::min(kStreamColumns, m - t0);
+        r.in.R += (size_t) t0 * W;
+        r.in.R_out += (size_t) t0 * W;
+        if (r.in.bo) r.in.bo += (size_t) t0 * H;
+        if (r.in.c_parts) r.in.c_parts += (size_t) t0 * r.in.c_k * H;
+        if (r.in.c_w) r.in.c_w += (size_t) t0 * r.in.c_k;
+        if (r.in.c_shared) r.in.c_shared += (size_t) t0 * H;
+        if (r.in.inj_prev) r.in.inj_prev += (size_t) t0 * 4;
+        if (r.inject_out) r.inject_out += (size_t) t0 * 4;
+        r.mixed += (size_t) t0 * H;
+        launch_stream(r, mode, s, stream);
+    }
+}
+#endif
+
 // The read's copies and inputs (false: w_down or w_up has no copy); an invalid read aborts.
 bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
     {
@@ -301,7 +325,11 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     if (a.T <= kStreamColumns)
         launch_stream(r, mode, s, stream);
     else
+#ifdef BASALT_VOLTA
+        launch_stream_slices(r, mode, s, stream);
+#else
         launch_encoded(r, mode, s, stream, true);
+#endif
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
@@ -318,7 +346,11 @@ bool read_on(const HcFusedArgs& a, Route route, void* stream_) {
     if (route == Route::Stream)
         launch_stream(r, mode, s, stream);
     else
+#ifdef BASALT_VOLTA
+        launch_stream_slices(r, mode, s, stream);
+#else
         launch_encoded(r, mode, s, stream, route == Route::Encoded);
+#endif
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
 }

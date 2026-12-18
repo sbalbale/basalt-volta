@@ -122,6 +122,11 @@ using Narrow = Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 2, Fp8MmaRaster::RowFa
 template <class Output>
 void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
+#ifdef BASALT_VOLTA
+    // no TMA on sm_70: the cp.async (software) tile kernel, looped over token slices
+    launch_fp8_a8_mma<Fp8A8T16R64K128>(p, out, LinearIdentityEpilogue{}, s);
+    return;
+#endif
     if (g.tokens <= 32 || g.rows % 128 != 0)
         launch_fp8_a8_tma_mma<Thin>(p, out, LinearIdentityEpilogue{}, s);
     else if (g.tokens <= 256)
@@ -170,7 +175,11 @@ void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
     const auto stream = (cudaStream_t) stream_;
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
     const LinearBf16Output out{reinterpret_cast<__nv_bfloat16*>(y), g.rows / 2};
+#ifdef BASALT_VOLTA
+    if (true) {
+#else
     if (g.tokens <= 64) {
+#endif
         using S = Fp8A8T16R64K128;
         launch_fp8_a8_mma<S>(p, out, SwiGluTokenMajorMmaEpilogue{}, stream, SwiGluTokenMajorMmaRows<S>{});
         return;
@@ -194,7 +203,11 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
     const auto stream = (cudaStream_t) stream_;
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
     const SharedF32Output out{y, beta, routed, g.rows};
+#ifdef BASALT_VOLTA
+    if (true) {
+#else
     if (g.tokens <= 64) {
+#endif
         using S = Fp8A8T16R64K128;
         launch_fp8_a8_mma<S>(p, out, SharedA8Epilogue{}, stream);
     } else if (g.tokens <= 256) {

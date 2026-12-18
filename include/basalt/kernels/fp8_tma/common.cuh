@@ -118,7 +118,9 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
     constexpr unsigned kUnitScale8 = 0x7Fu;
     constexpr unsigned short kScaleBlockId = 0;
     constexpr unsigned short kScaleThreadId = 0;
-    ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m1 */
+    // basalt-volta: unit scale (0x7F = 2^0) makes the block-scaled form the plain E4M3 product
+    (void) kUnitScale8; (void) kScaleBlockId; (void) kScaleThreadId;
+    ::volta::mma_16832_e4m3_f32(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1, c0, c1, c2, c3);
 }
 
 // ---- pipeline -----------------------------------------------------------------------------------------------------
