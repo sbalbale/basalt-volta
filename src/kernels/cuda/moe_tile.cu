@@ -446,13 +446,167 @@ void warm_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, u
 }
 
 #ifdef BASALT_VOLTA
+// basalt-volta: NVFP4 experts for a few entries a tile on CUDA cores.  The products are expert_tile.cuh's: chain m of
+// an output is the fp32 sum of the exact f16 products of pairs 2m and 2m + 1 of every 16-value sub-block over K, the
+// output (c0 + c1) + (c2 + c3) times the expert's scale.  Within a chain the order of the fp32 adds differs from the
+// MMA's (rounding only).  A warp an output channel (gate/up: its gate and up rows), lanes over the sub-blocks.
+namespace vx {
+constexpr int kTT = 8;          // entries a tile (the planner's tiles of 8)
+constexpr int kWarps = 4;
+constexpr int kChW = 8;         // channels a warp
+constexpr int kChB = kWarps * kChW;
+
+// a sub-block's 4 chain partials for NT tokens: codes (two words, bytes j = 0..7), scale byte, activations a[t] (8 words)
+template<int NT>
+__device__ __forceinline__ void sub_dot(uint32_t c0, uint32_t c1, uint32_t sb, const uint4 (&a)[NT][2], int n, float (&acc)[NT][4]) {
+    const uint32_t s2 = xt::ue4m3_f16x2(sb);
+    uint32_t d[8];
+    {
+        uint32_t lo[4], hi[4];
+        e2m1x8_f16x2(c0, lo);
+        e2m1x8_f16x2(c1, hi);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { d[j] = xt::hmul2_u(lo[j], s2); d[4 + j] = xt::hmul2_u(hi[j], s2); }
+    }
+    float2 wf[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) wf[j] = __half22float2(*reinterpret_cast<const __half2*>(&d[j]));
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        if (t >= n) break;
+        const uint32_t xw[8] = {a[t][0].x, a[t][0].y, a[t][0].z, a[t][0].w, a[t][1].x, a[t][1].y, a[t][1].z, a[t][1].w};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float2 xf = __half22float2(*reinterpret_cast<const __half2*>(&xw[j]));
+            acc[t][j >> 1] = fmaf(wf[j].y, xf.y, fmaf(wf[j].x, xf.x, acc[t][j >> 1]));
+        }
+    }
+}
+
+// a row's (K values, NVFP4 rows of K/64 36-byte blocks) chain partials of this lane, for n entries' activation rows
+template<int K, int NT>
+__device__ __forceinline__ void row_dot(const uint8_t* row, const uint16_t* const (&xr)[NT], int n, int lane, float (&acc)[NT][4]) {
+    constexpr int SB = K / 16;   // sub-blocks
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < (SB + 31) / 32; ++i) {
+        const int sbi = lane + 32 * i;
+        if (SB % 32 != 0 && sbi >= SB) break;
+        const int b = sbi >> 2, c = sbi & 3;
+        const uint8_t* blk = row + b * 36;
+        const uint32_t sb = __ldg(blk + c);
+        const uint32_t c0 = __ldg(reinterpret_cast<const uint32_t*>(blk + 4 + 8 * c));
+        const uint32_t c1 = __ldg(reinterpret_cast<const uint32_t*>(blk + 8 + 8 * c));
+        uint4 a[NT][2];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t >= n) break;
+            const uint4* ap = reinterpret_cast<const uint4*>(xr[t] + b * 64 + 16 * c);
+            a[t][0] = __ldg(ap);
+            a[t][1] = __ldg(ap + 1);
+        }
+        sub_dot<NT>(c0, c1, sb, a, n, acc);
+    }
+}
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+template<int NT>
+__device__ __forceinline__ float chains_of(float (&acc)[NT][4], int t) {
+    const float a0 = warp_sum(acc[t][0]), a1 = warp_sum(acc[t][1]), a2 = warp_sum(acc[t][2]), a3 = warp_sum(acc[t][3]);
+    return __fadd_rn(__fadd_rn(a0, a1), __fadd_rn(a2, a3));
+}
+
+template<int NT>
+__global__ void __launch_bounds__(kWarps * 32) gate_up_kernel(xt::Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
+                                                              uint16_t* __restrict__ H) {
+    __shared__ int s_t[3];
+    const int nblk = (int) L.n_ff / kChB;
+    const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
+    if (threadIdx.x < 32) xt::find_tile<kTT>(P, tile, s_t);
+    __syncthreads();
+    const int gi = s_t[0];
+    if (gi < 0) return;
+    const int e0 = s_t[1], n = s_t[2];
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
+    const float sg = xt::expert_scale<xt::kNvfp4>(blob, L, 0), su = xt::expert_scale<xt::kNvfp4>(blob, L, 1);
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    constexpr int ROWB = kHidden / 64 * 36;
+    const uint16_t* xr[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) xr[t] = X + (size_t) (t < n ? P.tok[e0 + t] : P.tok[e0]) * kHidden;
+    for (int k = 0; k < kChW; ++k) {
+        const int i = rblk * kChB + w * kChW + k;
+        float ga[NT][4], ua[NT][4];
+        row_dot<kHidden, NT>(blob + (size_t) i * ROWB, xr, n, lane, ga);
+        row_dot<kHidden, NT>(blob + L.up_off + (size_t) i * ROWB, xr, n, lane, ua);
+        const int pos = xt::xh_pos(i);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t >= n) break;
+            const float gv = chains_of<NT>(ga, t), uv = chains_of<NT>(ua, t);
+            if (lane == 0)
+                H[(size_t) (e0 + t) * L.n_ff + pos] = __half_as_ushort(__float2half_rn(xt::swiglu(L, __fmul_rn(gv, sg), __fmul_rn(uv, su))));
+        }
+    }
+}
+
+template<int NT>
+__global__ void __launch_bounds__(kWarps * 32) down_kernel(xt::Plan P, NativeExpertLayout L, const uint16_t* __restrict__ Hin,
+                                                           float* __restrict__ out) {
+    __shared__ int s_t[3];
+    const int nblk = (int) L.n_embd / kChB;
+    const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
+    if (threadIdx.x < 32) xt::find_tile<kTT>(P, tile, s_t);
+    __syncthreads();
+    const int gi = s_t[0];
+    if (gi < 0) return;
+    const int e0 = s_t[1], n = s_t[2];
+    const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
+    const float sd = xt::expert_scale<xt::kNvfp4>(blob, L, 2);
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    constexpr int ROWB = kFf / 64 * 36;
+    const uint16_t* hr[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) hr[t] = Hin + (size_t) (e0 + (t < n ? t : 0)) * kFf;
+    for (int k = 0; k < kChW; ++k) {
+        const int ch = rblk * kChB + w * kChW + k;
+        float acc[NT][4];
+        row_dot<kFf, NT>(blob + L.down_off + (size_t) ch * ROWB, hr, n, lane, acc);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t >= n) break;
+            const float v = chains_of<NT>(acc, t);
+            if (lane == 0) out[(size_t) P.dst[e0 + t] * L.n_embd + ch] = __fmul_rn(v, sd);
+        }
+    }
+}
+}  // namespace vx
+
 static void volta_gate_up(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, cudaStream_t s) {
     const int words = rows * kHidden / 2;
     launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
-    layout_gate_up_by_pairs<xt::kNvfp4, kHidden, kFf>(layout_of(e), e.n_expert, p, xh, h, s);
+    const NativeExpertLayout L = layout_of(e);
+    if (L.n_ff != kFf || L.n_embd != kHidden) {
+        layout_gate_up_by_pairs<xt::kNvfp4, kHidden, kFf>(L, e.n_expert, p, xh, h, s);
+        return;
+    }
+    const int items = xt::max_tiles(p.pairs, e.n_expert, vx::kTT) * (kFf / vx::kChB);
+    (void) pdl_consume_plain();
+    vx::gate_up_kernel<vx::kTT><<<(unsigned) items, vx::kWarps * 32, 0, s>>>(plan_of(p), L, xh, h);
 }
 static void volta_down(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
-    layout_down_by_pairs<xt::kNvfp4, kHidden, kFf>(layout_of(e), e.n_expert, p, h, y, s);
+    const NativeExpertLayout L = layout_of(e);
+    if (L.n_ff != kFf || L.n_embd != kHidden) {
+        layout_down_by_pairs<xt::kNvfp4, kHidden, kFf>(L, e.n_expert, p, h, y, s);
+        return;
+    }
+    const int items = xt::max_tiles(p.pairs, e.n_expert, vx::kTT) * (kHidden / vx::kChB);
+    (void) pdl_consume_plain();
+    vx::down_kernel<vx::kTT><<<(unsigned) items, vx::kWarps * 32, 0, s>>>(plan_of(p), L, h, y);
 }
 #endif
 
