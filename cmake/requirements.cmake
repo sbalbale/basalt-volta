@@ -24,7 +24,12 @@ function(_basalt_cuda_min)
   if(NOT _line MATCHES "\"([0-9]+\\.[0-9]+)")
     _basalt_requirement_failed("${_yml} names no CUDA_VERSION: the minimum CUDA version is read from it")
   endif()
-  set(BASALT_CUDA_MIN "${CMAKE_MATCH_1}" PARENT_SCOPE)
+  set(_min "${CMAKE_MATCH_1}")
+  # basalt-volta: CUDA 13 dropped sm_70, so a Volta build takes the last toolkit that still targets it
+  if(CMAKE_CUDA_ARCHITECTURES MATCHES "^70")
+    set(_min "12.8")
+  endif()
+  set(BASALT_CUDA_MIN "${_min}" PARENT_SCOPE)
 endfunction()
 
 function(basalt_check_build_tools)
