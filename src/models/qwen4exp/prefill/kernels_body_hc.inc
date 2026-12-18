@@ -1,3 +1,4 @@
+#include "volta/volta_compat.cuh"  // basalt-volta
 // src/models/qwen4exp/prefill/kernels_body_hc.inc - the hyper-connection kernels of kernels_body.inc: included by it
 // once per shape (Q4_NS, Q4_SHAPE), after the constants and helpers at its head.
 namespace Q4_NS {
@@ -73,20 +74,15 @@ static_assert(LR % UM_BK == 0 && N % UM_BD == 0 && UM_KT >= UM_ST - 1, "gr_up_mi
 
 __device__ __forceinline__ void um_cp16(void* smem, const void* gmem, bool valid) {
     const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "r"(valid ? 16 : 0));
+    ::volta::cp_async((sa), (const void*) (gmem), 16, (valid ? 16 : 0));
 }
-__device__ __forceinline__ void um_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void um_commit() { ::volta::cp_async_commit(); ::volta::cp_async_wait(); }
 __device__ __forceinline__ void um_ldsm4(uint32_t (&r)[4], const void* smem) {
     const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(sa));
+    ::volta::ldmatrix_x4<false>((r[0]), (r[1]), (r[2]), (r[3]), (sa));
 }
 __device__ __forceinline__ void um_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-                 "{%0,%1,%2,%3};\n"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    ::volta::mma_16816_f32<true>((d[0]), (d[1]), (d[2]), (d[3]), (uint32_t) (a[0]), (uint32_t) (a[1]), (uint32_t) (a[2]), (uint32_t) (a[3]), (uint32_t) (b0), (uint32_t) (b1), (d[0]), (d[1]), (d[2]), (d[3]));
 }
 // a tile row (UM_BK bf16) is four 16-byte chunks, the chunk index XORed with the row's bits 1-2 so that the eight rows
 // of an ldmatrix read sit in distinct banks
@@ -139,7 +135,7 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
     for (int s = 0; s < UM_ST - 1; ++s) load(s, s);
 #pragma unroll 1
     for (int kt = 0; kt < UM_KT; ++kt) {
-        asm volatile("cp.async.wait_group %0;\n" ::"n"(UM_ST - 2));
+        ::volta::cp_async_commit(); ::volta::cp_async_wait();
         __syncthreads();
         if (kt + UM_ST - 1 < UM_KT) load((kt + UM_ST - 1) % UM_ST, kt + UM_ST - 1);
         else um_commit();
@@ -217,16 +213,10 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_kernel(const uint16_t* __res
 constexpr int UQ_KT = LR / 2 / UM_BK;
 static_assert(LR % (2 * UM_BK) == 0 && UQ_KT >= UM_ST - 1, "gr_up_mix_q tiles");
 __device__ __forceinline__ void uq_mma(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-                 "{%0,%1,%2,%3};\n"
-                 : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    ::volta::mma_16832_s32<false>((d[0]), (d[1]), (d[2]), (d[3]), (uint32_t) (a[0]), (uint32_t) (a[1]), (uint32_t) (a[2]), (uint32_t) (a[3]), (uint32_t) (b0), (uint32_t) (b1), (d[0]), (d[1]), (d[2]), (d[3]));
 }
 __device__ __forceinline__ void uq_mma(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-                 "{%0,%1,%2,%3};\n"
-                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    ::volta::mma_16832_e4m3_f32(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b0, b1, d[0], d[1], d[2], d[3]);  // basalt-volta
 }
 // The weight row staged as column g (0..31) of a block's tile: a warp's 16 columns are its two 8-column MMA tiles, and
 // tile db column c holds d = 4 (c / 2) + 2 db + c % 2, so the lane that owns columns 2 q, 2 q + 1 of both tiles holds
@@ -288,7 +278,7 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
     for (int s = 0; s < UM_ST - 1; ++s) load(s, s);
 #pragma unroll 1
     for (int kt = 0; kt < UQ_KT; ++kt) {
-        asm volatile("cp.async.wait_group %0;\n" ::"n"(UM_ST - 2));
+        ::volta::cp_async_commit(); ::volta::cp_async_wait();
         __syncthreads();
         if (kt + UM_ST - 1 < UQ_KT) load((kt + UM_ST - 1) % UM_ST, kt + UM_ST - 1);
         else um_commit();

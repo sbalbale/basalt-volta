@@ -255,6 +255,31 @@ __device__ __forceinline__ float e4m3_val(uint32_t b) {  // b: 8-bit code, OCP E
     else v = ldexpf((float) (8 + m), (int) e - 10);
     return s ? -v : v;
 }
+
+// m16n8k32 E4M3 x E4M3 -> f32 (same fragment layout as the s8 form). Each product of two E4M3 values is exact in
+// f32; the sum is f32, as on the tensor core (whose internal add order is unspecified).
+__device__ __forceinline__ float dot4_e4m3(uint32_t a, uint32_t b, float acc) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc = fmaf(e4m3_val((a >> (8 * i)) & 0xff), e4m3_val((b >> (8 * i)) & 0xff), acc);
+    return acc;
+}
+__device__ __forceinline__ void mma_16832_e4m3_f32(float& d0, float& d1, float& d2, float& d3, uint32_t a0, uint32_t a1,
+                                                   uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1, float c0,
+                                                   float c1, float c2, float c3) {
+    const int l = lane_id(), g = l >> 2, t = l & 3;
+    float s0 = c0, s1 = c1, s2 = c2, s3 = c3;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int la = g * 4 + q, lb0 = (2 * t) * 4 + q, lb1 = (2 * t + 1) * 4 + q;
+        const uint32_t A0 = __shfl_sync(kFull, a0, la), A1 = __shfl_sync(kFull, a1, la);
+        const uint32_t A2 = __shfl_sync(kFull, a2, la), A3 = __shfl_sync(kFull, a3, la);
+        const uint32_t B00 = __shfl_sync(kFull, b0, lb0), B01 = __shfl_sync(kFull, b1, lb0);
+        const uint32_t B10 = __shfl_sync(kFull, b0, lb1), B11 = __shfl_sync(kFull, b1, lb1);
+        s0 = dot4_e4m3(A0, B00, s0); s1 = dot4_e4m3(A0, B10, s1); s2 = dot4_e4m3(A1, B00, s2); s3 = dot4_e4m3(A1, B10, s3);
+        s0 = dot4_e4m3(A2, B01, s0); s1 = dot4_e4m3(A2, B11, s1); s2 = dot4_e4m3(A3, B01, s2); s3 = dot4_e4m3(A3, B11, s3);
+    }
+    d0 = s0; d1 = s1; d2 = s2; d3 = s3;
+}
 // cvt.rn.f16x2.e2m1x2 d, b8: the low nibble to the low half
 __device__ __forceinline__ uint32_t cvt_f16x2_e2m1x2(uint32_t b) {
     const __half2 h = __floats2half2_rn(e2m1_val(b & 0xf), e2m1_val((b >> 4) & 0xf));

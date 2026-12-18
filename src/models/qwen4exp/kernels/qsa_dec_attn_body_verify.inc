@@ -1,3 +1,4 @@
+#include "volta/volta_compat.cuh"  // basalt-volta
 // src/models/qwen4exp/kernels/qsa_dec_attn_body_verify.inc - the verify and batch rows on tensor cores of
 // qsa_dec_attn_body.inc: included by it once per shape (Q4_NS, Q4_SHAPE), after the chunk and merge part.
 namespace Q4_NS {
@@ -87,13 +88,11 @@ __device__ __forceinline__ void v_wait(int pending) {   // cp.async groups still
 
 __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
     const unsigned s = (unsigned) __cvta_generic_to_shared(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+    ::volta::ldmatrix_x4<false>((r[0]), (r[1]), (r[2]), (r[3]), (s));
 }
 __device__ __forceinline__ void ldsm_x4_t(uint32_t (&r)[4], const void* p) {
     const unsigned s = (unsigned) __cvta_generic_to_shared(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+    ::volta::ldmatrix_x4<true>((r[0]), (r[1]), (r[2]), (r[3]), (s));
 }
 __device__ __forceinline__ float v_ex2(float x) {
     float y;

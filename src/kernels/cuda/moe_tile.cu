@@ -222,6 +222,12 @@ void check_shape(const Experts& e, const TilePlan& p, const char* what) {
 
 }  // namespace
 
+#ifdef BASALT_VOLTA
+// basalt-volta: NVFP4 experts through expert_tile.cuh's cp.async kernels (the peer tier's shapes), whose entries carry the
+// TMA kernels' bits; defined at the end of the file
+static void volta_gate_up(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, cudaStream_t s);
+static void volta_down(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s);
+#endif
 void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, void* stream) {
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe gate_up_tile");
@@ -237,6 +243,11 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         check("moe gate_up_tile");
         return;
     }
+#ifdef BASALT_VOLTA
+    volta_gate_up(e, p, x, rows, xh, h, s);
+    check("moe gate_up_tile");
+    return;
+#endif
     const bool small_bulk = p.pairs < kWideGateUp && compact_sm();
     if (p.pairs < kWideGateUp && !small_bulk) {
         gate_up_one<GateUpSmall>(e, p, x, h, s);
@@ -274,6 +285,11 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
         return;
     }
     const cudaStream_t s = (cudaStream_t) stream;
+#ifdef BASALT_VOLTA
+    volta_down(e, p, h, y, s);
+    check("moe down_tile");
+    return;
+#endif
     if (p.pairs < kWideDown) {
         if (compact_sm()) down_one<DownBulk>(e, p, h, y, s);
         else down_one<Down>(e, p, h, y, s);
@@ -428,5 +444,16 @@ void warm_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, u
         down_layout(L, n_expert, w, h, y, stream);
     }
 }
+
+#ifdef BASALT_VOLTA
+static void volta_gate_up(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, cudaStream_t s) {
+    const int words = rows * kHidden / 2;
+    launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
+    layout_gate_up_by_pairs<xt::kNvfp4, kHidden, kFf>(layout_of(e), e.n_expert, p, xh, h, s);
+}
+static void volta_down(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
+    layout_down_by_pairs<xt::kNvfp4, kHidden, kFf>(layout_of(e), e.n_expert, p, h, y, s);
+}
+#endif
 
 }  // namespace basalt::kernels::moe

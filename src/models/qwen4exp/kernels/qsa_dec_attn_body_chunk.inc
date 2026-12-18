@@ -1,3 +1,4 @@
+#include "volta/volta_compat.cuh"  // basalt-volta
 // src/models/qwen4exp/kernels/qsa_dec_attn_body_chunk.inc - the chunk and merge device code of
 // qsa_dec_attn_body.inc: included by it once per shape (Q4_NS, Q4_SHAPE), after the constants at its head.
 namespace Q4_NS {
@@ -46,13 +47,13 @@ __device__ __forceinline__ int head_of_lane(int lane) {
 
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem) {
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
+    ::volta::cp_async((s), (const void*) (gmem), 16);
 }
 __device__ __forceinline__ void cp_async8(void* smem, const void* gmem) {
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(s), "l"(gmem));
+    ::volta::cp_async((s), (const void*) (gmem), 8);
 }
-__device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void cp_async_wait_all() { ::volta::cp_async_commit(); ::volta::cp_async_wait(); }
 
 // Shared chunk rows hold the pool's fp16, int8 or packed Q4_0 data. Only int8 stages separate scales.
 template <int KV_MODE> struct ChunkSmem {
