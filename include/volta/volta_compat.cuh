@@ -242,10 +242,11 @@ __device__ __forceinline__ void mma_16816_s32(S& d0, S& d1, S& d2, S& d3, uint32
 }
 
 // ---- conversions --------------------------------------------------------------------------------------------------
+// E2M1s sign, exponent and mantissa bits placed in f16s fields are the value / 2^14 (the subnormal 0.5 included):
+// exact, and no table (a runtime-indexed table lives in local memory)
+__device__ __forceinline__ uint32_t e2m1_f16bits(uint32_t n) { return ((n & 7u) << 9) | ((n & 8u) << 12); }
 __device__ __forceinline__ float e2m1_val(uint32_t n) {  // n: 4-bit code
-    const float mag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
-    const float v = mag[n & 7];
-    return (n & 8) ? -v : v;
+    return __half2float(__ushort_as_half((unsigned short) e2m1_f16bits(n))) * 16384.0f;
 }
 __device__ __forceinline__ float e4m3_val(uint32_t b) {  // b: 8-bit code, OCP E4M3 (NaN 0x7f/0xff); exact via f16
     // E4M3's bits shifted into f16's fields are the value / 256 (normals and subnormals alike); NaN kept as NaN
@@ -281,7 +282,8 @@ __device__ __forceinline__ void mma_16832_e4m3_f32_emu(float& d0, float& d1, flo
 }
 // cvt.rn.f16x2.e2m1x2 d, b8: the low nibble to the low half
 __device__ __forceinline__ uint32_t cvt_f16x2_e2m1x2(uint32_t b) {
-    const __half2 h = __floats2half2_rn(e2m1_val(b & 0xf), e2m1_val((b >> 4) & 0xf));
+    const uint32_t bits = e2m1_f16bits(b & 0xfu) | (e2m1_f16bits((b >> 4) & 0xfu) << 16);
+    const __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&bits), __float2half2_rn(16384.0f));
     return *(const uint32_t*) &h;
 }
 __device__ __forceinline__ uint32_t cvt_bf16x2_e2m1x2(uint32_t b) {
