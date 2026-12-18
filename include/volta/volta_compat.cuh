@@ -15,6 +15,13 @@ namespace volta {
 
 constexpr unsigned kFull = 0xffffffffu;
 
+// the lane within the warp (threadIdx.x & 31 is wrong when blockDim.x is not a multiple of 32, e.g. dim3(16, 8))
+__device__ __forceinline__ int lane_id() {
+    unsigned l;
+    asm("mov.u32 %0, %%laneid;" : "=r"(l));
+    return (int) l;
+}
+
 // an instruction with no Volta form yet: stop the kernel with the place to port
 static __device__ __noinline__ void unported(const char* file, int line) {
     printf("basalt-volta: unported instruction at %s:%d\n", file, line);
@@ -33,7 +40,10 @@ __device__ __forceinline__ uint16_t lds16(uint32_t a) {
     return v;
 }
 __device__ __forceinline__ uint32_t saddr(uint32_t a) { return a; }
-__device__ __forceinline__ uint32_t saddr(uint64_t a) { return (uint32_t) __cvta_generic_to_shared((const void*) a); }
+// a 64-bit value is a generic address unless it is already a shared-window offset (a size_t from __cvta_generic_to_shared)
+__device__ __forceinline__ uint32_t saddr(uint64_t a) {
+    return __isShared((const void*) a) ? (uint32_t) __cvta_generic_to_shared((const void*) a) : (uint32_t) a;
+}
 __device__ __forceinline__ uint32_t saddr(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 
 // ---- cp.async: a synchronous copy. commit/wait are no-ops: the data is in shared memory when the call returns, and the
@@ -46,7 +56,7 @@ __device__ __forceinline__ void cp_async(uint32_t dst, const void* src, int byte
             v = *(const uint4*) src;
         } else if (src_bytes > 0) {
             const uint8_t* s = (const uint8_t*) src;
-            uint8_t b[16] = {};
+            alignas(16) uint8_t b[16] = {};
             for (int i = 0; i < src_bytes; ++i) b[i] = s[i];
             v = *(const uint4*) b;
         }
@@ -57,7 +67,7 @@ __device__ __forceinline__ void cp_async(uint32_t dst, const void* src, int byte
             v = *(const uint2*) src;
         } else if (src_bytes > 0) {
             const uint8_t* s = (const uint8_t*) src;
-            uint8_t b[8] = {};
+            alignas(8) uint8_t b[8] = {};
             for (int i = 0; i < src_bytes; ++i) b[i] = s[i];
             v = *(const uint2*) b;
         }
@@ -88,7 +98,7 @@ __device__ __forceinline__ void cp_async_wait() { __threadfence_block(); }
 // columns 2(l%4), 2(l%4)+1 of each matrix. Transposed: elements (2(l%4), l/4) and (2(l%4)+1, l/4).
 template <bool TRANS>
 __device__ __forceinline__ uint32_t ldm_one(uint32_t my_addr, int m) {
-    const int l = threadIdx.x & 31;
+    const int l = lane_id();
     if (!TRANS) {
         const uint32_t row = __shfl_sync(kFull, my_addr, m * 8 + l / 4);
         return lds32(row + 4 * (l % 4));
@@ -133,7 +143,7 @@ template <bool BF16>
 __device__ __forceinline__ void mma_16816_f32(float& d0, float& d1, float& d2, float& d3, uint32_t a0, uint32_t a1,
                                               uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1, float c0, float c1,
                                               float c2, float c3) {
-    const int l = threadIdx.x & 31, g = l >> 2, t = l & 3;
+    const int l = lane_id(), g = l >> 2, t = l & 3;
     float s0 = c0, s1 = c1, s2 = c2, s3 = c3;
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
@@ -174,7 +184,7 @@ __device__ __forceinline__ float tf32(uint32_t v) { return __uint_as_float(v & 0
 __device__ __forceinline__ void mma_1688_tf32(float& d0, float& d1, float& d2, float& d3, uint32_t a0, uint32_t a1,
                                               uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1, float c0, float c1,
                                               float c2, float c3) {
-    const int l = threadIdx.x & 31, g = l >> 2, t = l & 3;
+    const int l = lane_id(), g = l >> 2, t = l & 3;
     float s0 = c0, s1 = c1, s2 = c2, s3 = c3;
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
@@ -201,7 +211,7 @@ __device__ __forceinline__ int dot4(uint32_t a, uint32_t b, int c) {
 template <bool AU8, class S>
 __device__ __forceinline__ void mma_16832_s32(S& d0, S& d1, S& d2, S& d3, uint32_t a0, uint32_t a1, uint32_t a2,
                                               uint32_t a3, uint32_t b0, uint32_t b1, int c0, int c1, int c2, int c3) {
-    const int l = threadIdx.x & 31, g = l >> 2, t = l & 3;
+    const int l = lane_id(), g = l >> 2, t = l & 3;
     int s0 = c0, s1 = c1, s2 = c2, s3 = c3;
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
@@ -218,7 +228,7 @@ __device__ __forceinline__ void mma_16832_s32(S& d0, S& d1, S& d2, S& d3, uint32
 template <class S>
 __device__ __forceinline__ void mma_16816_s32(S& d0, S& d1, S& d2, S& d3, uint32_t a0, uint32_t a1, uint32_t b0,
                                               int c0, int c1, int c2, int c3) {
-    const int l = threadIdx.x & 31, g = l >> 2, t = l & 3;
+    const int l = lane_id(), g = l >> 2, t = l & 3;
     int s0 = c0, s1 = c1, s2 = c2, s3 = c3;
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
@@ -278,6 +288,24 @@ __device__ __forceinline__ uint32_t mul_bf16x2(uint32_t a, uint32_t b) {
 __device__ __forceinline__ uint32_t cvt_bf16x2_f32(float hi, float lo) {
     const __nv_bfloat162 h = __floats2bfloat162_rn(lo, hi);
     return *(const uint32_t*) &h;
+}
+// the same with the operands as bit patterns (asm "r" operands: cvt.rn.bf16x2.f32 d, %r_hi, %r_lo)
+__device__ __forceinline__ uint32_t cvt_bf16x2_f32(uint32_t hi, uint32_t lo) {
+    return cvt_bf16x2_f32(__uint_as_float(hi), __uint_as_float(lo));
+}
+// cvt.rna.tf32.f32 d, a (sm_80): nearest, ties away from zero, low 13 bits zero; NaN -> canonical NaN
+__device__ __forceinline__ uint32_t cvt_rna_tf32_f32(float x) {
+    const uint32_t u = __float_as_uint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return 0x7fffffffu;
+    return (u + 0x1000u) & 0xffffe000u;
+}
+// movmatrix.sync.aligned.m8n8.trans.b16 d, a (sm_75): lane l holds row l/4, columns 2(l%4).. of the transpose
+__device__ __forceinline__ uint32_t movmatrix_trans(uint32_t a) {
+    const int l = lane_id(), r = l >> 2, c = 2 * (l & 3);
+    const uint32_t x0 = __shfl_sync(kFull, a, c * 4 + (r >> 1));
+    const uint32_t x1 = __shfl_sync(kFull, a, (c + 1) * 4 + (r >> 1));
+    const int sh = (r & 1) * 16;
+    return ((x0 >> sh) & 0xffffu) | (((x1 >> sh) & 0xffffu) << 16);
 }
 // cvt.rn.satfinite.e2m1x2.f32 d(b8), hi, lo: round to nearest even on the e2m1 grid, saturate to +-6
 __device__ __forceinline__ uint32_t f32_to_e2m1(float x) {

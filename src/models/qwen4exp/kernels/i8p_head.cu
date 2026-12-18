@@ -3,6 +3,7 @@
 // A warp takes a row at a time, lane L its blocks L and L + 32 (the planes' bytes of a row read in coalesced runs), the
 // next row loaded while this one is computed.  The window's activations sit in shared memory per block half, so the
 // lanes' 16-byte reads are contiguous.
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/i8p.cuh"

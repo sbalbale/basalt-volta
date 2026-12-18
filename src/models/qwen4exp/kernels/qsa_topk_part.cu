@@ -11,6 +11,7 @@
 // selects among the partitions' candidates, FAN lists of candidates a CTA: past FAN partitions a level of merges
 // first leaves each group of FAN lists its K best (and again past FAN groups), so the context's depth adds levels and
 // never another kernel. The kept blocks' cells go out in ascending order.
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
