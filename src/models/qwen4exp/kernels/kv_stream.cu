@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/kv_stream.cu - see include/basalt/models/qwen4exp/kernels/kv_stream.hpp.
 #include "basalt/core/device_copy.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"

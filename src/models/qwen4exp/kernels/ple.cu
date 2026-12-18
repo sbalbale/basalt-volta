@@ -12,6 +12,7 @@
 //
 // ple_value is the single-token BF16/F32 MMVF, and the post-projection arithmetic is `native_ple_postops`.
 #include "basalt/models/qwen4exp/kernels/ple.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"

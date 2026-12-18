@@ -2,6 +2,7 @@
 //
 // Built with --use_fast_math like native_mmvq.cu, whose one-column Q8_0 x q8_1 dot the exact rows repeat.
 #include "basalt/models/qwen4exp/kernels/q80_proxy.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/head_proxy.cuh"

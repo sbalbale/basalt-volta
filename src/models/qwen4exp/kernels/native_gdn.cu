@@ -24,6 +24,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_gdn.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstddef>

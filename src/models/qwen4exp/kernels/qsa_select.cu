@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/qsa_select.cu - see include/basalt/models/qwen4exp/kernels/qsa_select.hpp.
 #include <cstdlib>
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include <cstring>
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"

@@ -5,3 +5,4 @@
 #define HC_FUSED_LR 256
 #define HC_FUSED_READ hc_fused_read_a3b
 #include "hc_fused.cu"
+#include "volta/volta_compat.cuh"  // basalt-volta

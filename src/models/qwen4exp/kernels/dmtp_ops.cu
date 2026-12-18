@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/dmtp_ops.cu - see include/basalt/models/qwen4exp/kernels/dmtp_ops.hpp.
 #include "basalt/models/qwen4exp/kernels/dmtp_ops.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 
 #include "basalt/log.hpp"
 

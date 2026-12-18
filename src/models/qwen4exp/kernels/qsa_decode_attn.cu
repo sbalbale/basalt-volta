@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/qsa_decode_attn.cu - see include/basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp.
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/kernels/packed_byte.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"

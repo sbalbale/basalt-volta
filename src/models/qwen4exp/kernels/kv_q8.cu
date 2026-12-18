@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/kv_q8.cu - see include/basalt/models/qwen4exp/kernels/kv_q8.hpp.
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 

@@ -41,6 +41,7 @@
 //    BIT-EXACT assertion plus a full-precision probe of the intermediate found it.  That is the strongest
 //    argument in this file for keeping both.
 #include "basalt/core/device_copy.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 
 #include "basalt/kernels/f16_bits.hpp"

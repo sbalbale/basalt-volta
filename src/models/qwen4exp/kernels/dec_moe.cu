@@ -3,6 +3,7 @@
 // variants (dec_moe_peer_*.cu, reached through dec_moe_peer.hpp), the VRAM share's pair kernels (dec_moe_vram.cu,
 // through dec_moe_vram.hpp) and the persistent experts (pk_moe.cu).
 #include "dec_moe_prelude.cuh"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "dec_moe_peer.hpp"
 #include "dec_moe_vram.hpp"
 #include "dec_moe_kernels.cuh"   // route, stage, wait and the tests

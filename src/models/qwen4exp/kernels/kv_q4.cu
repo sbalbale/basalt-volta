@@ -1,6 +1,7 @@
 // src/models/qwen4exp/kernels/kv_q4.cu - see include/basalt/models/qwen4exp/kernels/kv_q4.hpp. Q4_0 blocks for K8V4 V and the shared NVFP4 layout
 // (with KV-streaming integration and a deterministic group maximum).
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"

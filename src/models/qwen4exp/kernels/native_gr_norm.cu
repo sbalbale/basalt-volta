@@ -23,6 +23,7 @@
 // SOFTWARE.
 
 #include "basalt/models/qwen4exp/kernels/native_gr_norm.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 
 #include <cuda_runtime.h>
 #include <cmath>

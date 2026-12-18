@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/ple_dev.cu - see include/basalt/models/qwen4exp/kernels/ple_dev.hpp.
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
 

@@ -35,6 +35,7 @@
 //     item's first weights into L2 while the current one runs.
 // Same math as above, rounded in another order: the products agree to the last bits, H's int8 codes almost always.
 #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/dec_moe_vram.cu - the VRAM share's pair kernels and their launch (see dec_moe_vram.hpp), on dec_moe.cuh's device code.
 #include "dec_moe_prelude.cuh"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "dec_moe_vram.hpp"
 
 namespace basalt::kernels {

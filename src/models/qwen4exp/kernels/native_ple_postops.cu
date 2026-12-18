@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/models/qwen4exp/kernels/native_gr_norm.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"

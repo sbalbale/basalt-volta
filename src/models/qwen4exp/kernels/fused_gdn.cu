@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/fused_gdn.cu - see include/basalt/models/qwen4exp/kernels/fused_gdn.hpp.
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 
 #include <cuda_runtime.h>
 

@@ -7,3 +7,4 @@
 #define MID_SPLIT -4
 #define MID_NS mkmid_a3b
 #include "mid_chain.cu"
+#include "volta/volta_compat.cuh"  // basalt-volta

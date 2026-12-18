@@ -8,6 +8,7 @@
 //
 // Every token's values come from the same operations in the same order whatever the token count.
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 
 #include <cooperative_groups.h>

@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/dec_moe_peer_t_m0.cu - the peer window kernel on the tensor-core experts, Q2 = false, MIX = false (see dec_moe_peer.hpp).
 #include "dec_moe_prelude.cuh"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "dec_moe_tile.cuh"
 #include "dec_moe_peer.cuh"
 #include "dec_moe_peer.hpp"

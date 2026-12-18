@@ -4,6 +4,7 @@
 // dequantizes with the stored bits agree exactly. Ties round to even (`__float2int_rn`), the contract in
 // kv_k8v5.hpp for Q8_0 and the nearest-integer rule for Q5_1's codes.
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>

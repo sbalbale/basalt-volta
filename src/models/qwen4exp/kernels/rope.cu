@@ -25,6 +25,7 @@
 // the mscale magnitude correction into the same cos/sin values.  All of it float64, in the reference's
 // order, so `rope_parity` can hold every variant to a bit-exact float64 transcription of the same spec.
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 
 #include <cuda_runtime.h>

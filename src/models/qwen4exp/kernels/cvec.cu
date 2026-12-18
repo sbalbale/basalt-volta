@@ -1,5 +1,6 @@
 // src/models/qwen4exp/kernels/cvec.cu - see include/basalt/models/qwen4exp/kernels/cvec.hpp.
 #include "basalt/core/device_copy.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 
 #include <cuda_runtime.h>

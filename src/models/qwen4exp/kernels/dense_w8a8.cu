@@ -5,6 +5,7 @@
 // meet once, in the epilogue.  The design follows NInfer's row-scaled W8A8 projection (Apache-2.0): per-row weight
 // scales, per-token activation scales, the scales applied to the accumulator at the end.
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/prefill/i8_gemm.hpp"

@@ -11,6 +11,7 @@
 // [320, 10240] so it holds `w_up[i][k]` with k contiguous - the reference's (hc*n_embd, hc_lr) row-major.  Both index
 // with no permutation at all.
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"

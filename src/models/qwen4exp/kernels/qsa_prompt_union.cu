@@ -9,6 +9,7 @@
 // NInfer's hash table. A tile whose union exceeds the configured cap (at most ULIMIT blocks) takes NInfer's split-D
 // kernel instead, per query.
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/log.hpp"

@@ -5,6 +5,7 @@
 // kernels hold four.  The tensor-core and two-pass scorers and the register kernels are built for 128 and decline this
 // geometry; this is the one that runs it.
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"

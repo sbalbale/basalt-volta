@@ -2,6 +2,7 @@
 //
 // Built with --use_fast_math like native_mmvq.cu, whose Q5_K x q8_1 dot this repeats.
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/packed_byte.hpp"
 #include "basalt/kernels/pdl.hpp"
