@@ -453,7 +453,8 @@ void warm_layout(const NativeExpertLayout& L, int n_expert, const TilePlan& p, u
 namespace vx {
 constexpr int kTT = 8;          // entries a tile (the planner's tiles of 8)
 constexpr int kWarps = 4;
-constexpr int kChW = 8;         // channels a warp
+constexpr int kChW = 4;         // channels a warp
+constexpr int kTP = 2;          // entries a pass (registers: the passes reread the rows from cache)
 constexpr int kChB = kWarps * kChW;
 
 // a sub-block's 4 chain partials for NT tokens: codes (two words, bytes j = 0..7), scale byte, activations a[t] (8 words)
@@ -535,22 +536,25 @@ __global__ void __launch_bounds__(kWarps * 32) gate_up_kernel(xt::Plan P, Native
     const float sg = xt::expert_scale<xt::kNvfp4>(blob, L, 0), su = xt::expert_scale<xt::kNvfp4>(blob, L, 1);
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     constexpr int ROWB = kHidden / 64 * 36;
-    const uint16_t* xr[NT];
+    for (int t0 = 0; t0 < n; t0 += kTP) {
+    const int m = min(kTP, n - t0);
+    const uint16_t* xr[kTP];
 #pragma unroll
-    for (int t = 0; t < NT; ++t) xr[t] = X + (size_t) (t < n ? P.tok[e0 + t] : P.tok[e0]) * kHidden;
+    for (int t = 0; t < kTP; ++t) xr[t] = X + (size_t) P.tok[e0 + t0 + (t < m ? t : 0)] * kHidden;
     for (int k = 0; k < kChW; ++k) {
         const int i = rblk * kChB + w * kChW + k;
-        float ga[NT][4], ua[NT][4];
-        row_dot<kHidden, NT>(blob + (size_t) i * ROWB, xr, n, lane, ga);
-        row_dot<kHidden, NT>(blob + L.up_off + (size_t) i * ROWB, xr, n, lane, ua);
+        float ga[kTP][4], ua[kTP][4];
+        row_dot<kHidden, kTP>(blob + (size_t) i * ROWB, xr, m, lane, ga);
+        row_dot<kHidden, kTP>(blob + L.up_off + (size_t) i * ROWB, xr, m, lane, ua);
         const int pos = xt::xh_pos(i);
 #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            if (t >= n) break;
-            const float gv = chains_of<NT>(ga, t), uv = chains_of<NT>(ua, t);
+        for (int t = 0; t < kTP; ++t) {
+            if (t >= m) break;
+            const float gv = chains_of<kTP>(ga, t), uv = chains_of<kTP>(ua, t);
             if (lane == 0)
-                H[(size_t) (e0 + t) * L.n_ff + pos] = __half_as_ushort(__float2half_rn(xt::swiglu(L, __fmul_rn(gv, sg), __fmul_rn(uv, su))));
+                H[(size_t) (e0 + t0 + t) * L.n_ff + pos] = __half_as_ushort(__float2half_rn(xt::swiglu(L, __fmul_rn(gv, sg), __fmul_rn(uv, su))));
         }
+    }
     }
 }
 
@@ -569,19 +573,22 @@ __global__ void __launch_bounds__(kWarps * 32) down_kernel(xt::Plan P, NativeExp
     const float sd = xt::expert_scale<xt::kNvfp4>(blob, L, 2);
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     constexpr int ROWB = kFf / 64 * 36;
-    const uint16_t* hr[NT];
+    for (int t0 = 0; t0 < n; t0 += kTP) {
+    const int m = min(kTP, n - t0);
+    const uint16_t* hr[kTP];
 #pragma unroll
-    for (int t = 0; t < NT; ++t) hr[t] = Hin + (size_t) (e0 + (t < n ? t : 0)) * kFf;
+    for (int t = 0; t < kTP; ++t) hr[t] = Hin + (size_t) (e0 + t0 + (t < m ? t : 0)) * kFf;
     for (int k = 0; k < kChW; ++k) {
         const int ch = rblk * kChB + w * kChW + k;
-        float acc[NT][4];
-        row_dot<kFf, NT>(blob + L.down_off + (size_t) ch * ROWB, hr, n, lane, acc);
+        float acc[kTP][4];
+        row_dot<kFf, kTP>(blob + L.down_off + (size_t) ch * ROWB, hr, m, lane, acc);
 #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            if (t >= n) break;
-            const float v = chains_of<NT>(acc, t);
-            if (lane == 0) out[(size_t) P.dst[e0 + t] * L.n_embd + ch] = __fmul_rn(v, sd);
+        for (int t = 0; t < kTP; ++t) {
+            if (t >= m) break;
+            const float v = chains_of<kTP>(acc, t);
+            if (lane == 0) out[(size_t) P.dst[e0 + t0 + t] * L.n_embd + ch] = __fmul_rn(v, sd);
         }
+    }
     }
 }
 }  // namespace vx
