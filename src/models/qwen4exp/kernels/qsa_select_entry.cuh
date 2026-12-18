@@ -210,6 +210,10 @@ namespace {
 bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* stream) {
     if (nq <= 0) return true;
+#ifdef BASALT_VOLTA   // basalt-volta: no thread-block clusters; the caller takes the one-CTA top-k (the same ids)
+    (void) scores; (void) steps; (void) cap; (void) s; (void) ids; (void) stream;   // basalt-volta
+    return false;   // basalt-volta
+#else
     if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s) || nq > 65535 || max_blocks <= 0) return false;
     const int64_t per_cta = (max_blocks + CL_N - 1) / CL_N;
     if (per_cta > 0xffff) return false;   // at most this many blocks can land in a single 16-bit bin
@@ -252,6 +256,7 @@ bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, 
     const cudaError_t e = cudaLaunchKernelEx(&cfg, kern, scores, steps, max_blocks, cap, ids);
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk cluster: %s", cudaGetErrorString(e)); core::end_engine(1); }
     return true;
+#endif   // basalt-volta
 }
 }  // namespace
 

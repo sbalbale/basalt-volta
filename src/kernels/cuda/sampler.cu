@@ -71,6 +71,10 @@ bool sampler_wide_reserve(int n_vocab, void* stream) {
 
 bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
     if (n_tokens <= 0 || n_vocab <= 0) return true;
+#ifdef BASALT_VOLTA   // basalt-volta: no thread-block clusters; false = nothing launched, the caller's plain path
+    (void) logits; (void) out; (void) stream;   // basalt-volta
+    return false;   // basalt-volta
+#else
     if (n_tokens > 65535) return false;
     // Per device (a layer split runs on several): 1 the cluster kernel runs here, 2 it does not - thread-block clusters, code built
     // for it (an older build's PTX holds a trap: the PTX version says which), and room for one cluster of kAmCtas CTAs.
@@ -110,11 +114,16 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
         std::exit(1);
     }
     return true;
+#endif   // basalt-volta
 }
 
 bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, const int32_t* map, int* out, float* probs,
                             void* stream) {
     if (n_tokens <= 0 || n_vocab <= 0) return true;
+#ifdef BASALT_VOLTA   // basalt-volta: no thread-block clusters; false = nothing launched, the caller's plain path
+    (void) logits; (void) map; (void) out; (void) probs; (void) stream;   // basalt-volta
+    return false;   // basalt-volta
+#else
     if (n_tokens > 65535) return false;
     // per device, as in sample_greedy_cluster: 1 runs here, 2 does not
     static int ok[64] = {};
@@ -154,6 +163,7 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
         std::exit(1);
     }
     return true;
+#endif   // basalt-volta
 }
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,

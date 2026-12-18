@@ -279,7 +279,11 @@ void dec_moe_combine(const float* parts, const float* peer_rows_m, const float* 
         cfg.blockDim = dim3(128);
         cfg.stream = static_cast<cudaStream_t>(stream);
         cfg.attrs = at;
+#ifdef BASALT_VOLTA
+        cfg.numAttrs = 0;   // basalt-volta: no programmatic launch on sm_70; stream order serialises (pdl_wait is a no-op)
+#else
         cfg.numAttrs = dep ? 1 : 0;
+#endif
         const int ki = int(k);
         const volatile uint32_t* none = nullptr;
         unsigned* nseen = nullptr;

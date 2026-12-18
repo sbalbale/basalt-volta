@@ -40,6 +40,8 @@ constexpr int CL_MAXQ = 16;    // larger calls (prefill sub-batches) fill the GP
 #define SEL_CLUSTER 1
 #else
 #define SEL_CLUSTER 0   // an older target's code is a trap; qsa_block_topk_cluster never launches it there
+// basalt-volta: sm_70 takes this branch (no clusters, no st.async); qsa_block_topk_cluster returns false under
+// basalt-volta: BASALT_VOLTA and qsa_block_topk runs upstream's one-CTA kernels (block_topk_reg/wide), the same ids.
 #endif
 
 #if SEL_CLUSTER

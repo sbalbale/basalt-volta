@@ -500,7 +500,11 @@ void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, size_t smem, cud
     cfg.dynamicSmemBytes = smem;
     cfg.stream = s;
     cfg.attrs = at;
+#ifdef BASALT_VOLTA
+    cfg.numAttrs = 0;   // basalt-volta: no programmatic launch on sm_70; plain stream order (pdl_wait is a no-op)
+#else
     cfg.numAttrs = 1;
+#endif
     (void) cudaLaunchKernelEx(&cfg, kernel, args...);   // an error stays for the caller's check
 }
 

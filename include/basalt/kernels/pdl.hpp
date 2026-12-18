@@ -53,7 +53,9 @@ private:
 #if defined(__CUDACC__)
 #include <cuda_runtime.h>
 
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12030
+// basalt-volta: no PDL_LAUNCH on sm_70 builds: every launch_pdl / pdl_launch_wanted / pdl_will_launch / hand launch
+// basalt-volta: keyed on PDL_LAUNCH is the plain launch, and pdl_wait / pdl_launch_dependents compile to nothing.
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12030 && !defined(BASALT_VOLTA)   // basalt-volta
 #define PDL_LAUNCH 1
 #include <map>
 #include <mutex>
