@@ -48,7 +48,15 @@ inline cudaError_t copy_cpu_inputs(float* host, const float* x, size_t width, co
     return cudaMemcpyBatchAsync(dst.data(), src.data(), bytes.data(), runs, &attr, &first, 1, stream);
 #else  // basalt-volta: CUDA 12.8 spells it with non-const sources and a fail index
     size_t fail = 0;
-    return cudaMemcpyBatchAsync(dst.data(), const_cast<void**>(src.data()), bytes.data(), runs, &attr, &first, 1, &fail, stream);
+    const cudaError_t e =
+        cudaMemcpyBatchAsync(dst.data(), const_cast<void**>(src.data()), bytes.data(), runs, &attr, &first, 1, &fail, stream);
+    if (e != cudaErrorNotSupported && e != cudaErrorInvalidValue) return e;
+    // basalt-volta: a 12.x runtime refuses the batch on some streams and drivers; the same runs one copy each, in order
+    (void) cudaGetLastError();
+    for (size_t r = 0; r < runs; ++r)
+        if (const cudaError_t c = cudaMemcpyAsync(dst[r], src[r], bytes[r], cudaMemcpyDeviceToHost, stream); c != cudaSuccess)
+            return c;
+    return cudaSuccess;
 #endif
 }
 

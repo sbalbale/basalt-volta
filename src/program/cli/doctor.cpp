@@ -68,6 +68,11 @@ Finding check_gpus(const std::vector<DoctorCard>& cards, bool known, int build_c
     if (cards.empty())
         return {true, "no GPU is visible (CUDA_VISIBLE_DEVICES may hide them): Basalt needs a Blackwell GPU of compute "
                       "capability " + need};
+#ifdef BASALT_VOLTA   // basalt-volta: the sm_70 build
+    if (!usable)
+        return {true, "no GPU of compute capability " + need + " is visible (found " + found +
+                          "): this build (basalt-volta) runs on a Volta card such as the Tesla V100"};
+#endif
     if (!usable)
         return {true, "no Blackwell GPU of compute capability " + need + " is visible (found " + found +
                           "): this build runs on " + (build_cc == 121 ? "the integrated GPU of a DGX Spark or RTX Spark"
