@@ -140,7 +140,7 @@ __device__ __forceinline__ int s8_at(uint32_t v, int i) { return (int) (int8_t) 
 // A: a0 (g, 2t..), a1 (g+8, 2t..), a2 (g, 2t+8..), a3 (g+8, 2t+8..). B: b0 (k 2t.., col g), b1 (k 2t+8.., col g).
 // C/D: c0,c1 (g, 2t, 2t+1), c2,c3 (g+8, 2t, 2t+1).
 template <bool BF16>
-__device__ __forceinline__ void mma_16816_f32(float& d0, float& d1, float& d2, float& d3, uint32_t a0, uint32_t a1,
+__device__ __forceinline__ void mma_16816_f32_emu(float& d0, float& d1, float& d2, float& d3, uint32_t a0, uint32_t a1,
                                               uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1, float c0, float c1,
                                               float c2, float c3) {
     const int l = lane_id(), g = l >> 2, t = l & 3;
@@ -170,10 +170,10 @@ __device__ __forceinline__ void mma_16816_f32(float& d0, float& d1, float& d2, f
 }
 // f16 accumulators (packed pairs): computed in FP32 and rounded once, as the instruction's result is
 template <class R>
-__device__ __forceinline__ void mma_16816_f16acc(R& d0, R& d1, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+__device__ __forceinline__ void mma_16816_f16acc_emu(R& d0, R& d1, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                  uint32_t b0, uint32_t b1, uint32_t c0, uint32_t c1) {
     float e0, e1, e2, e3;
-    mma_16816_f32<false>(e0, e1, e2, e3, a0, a1, a2, a3, b0, b1, lo_f16(c0), hi_f16(c0), lo_f16(c1), hi_f16(c1));
+    mma_16816_f32_emu<false>(e0, e1, e2, e3, a0, a1, a2, a3, b0, b1, lo_f16(c0), hi_f16(c0), lo_f16(c1), hi_f16(c1));
     const __half2 x = __floats2half2_rn(e0, e1), y = __floats2half2_rn(e2, e3);
     d0 = *(const uint32_t*) &x;
     d1 = *(const uint32_t*) &y;
@@ -247,13 +247,12 @@ __device__ __forceinline__ float e2m1_val(uint32_t n) {  // n: 4-bit code
     const float v = mag[n & 7];
     return (n & 8) ? -v : v;
 }
-__device__ __forceinline__ float e4m3_val(uint32_t b) {  // b: 8-bit code, OCP E4M3 (NaN 0x7f/0xff)
-    const uint32_t s = b & 0x80, e = (b >> 3) & 0xf, m = b & 7;
-    float v;
-    if ((b & 0x7f) == 0x7f) v = __uint_as_float(0x7fc00000u);
-    else if (e == 0) v = ldexpf((float) m, -9);
-    else v = ldexpf((float) (8 + m), (int) e - 10);
-    return s ? -v : v;
+__device__ __forceinline__ float e4m3_val(uint32_t b) {  // b: 8-bit code, OCP E4M3 (NaN 0x7f/0xff); exact via f16
+    // E4M3's bits shifted into f16's fields are the value / 256 (normals and subnormals alike); NaN kept as NaN
+    const uint32_t u = (b & 0xffu) << 8;
+    const uint32_t m = (u >> 1) & 0x3f80u, nan = (m + 0x0080u) & 0x4000u;
+    const unsigned short r = (unsigned short) ((u & 0x8000u) | m | nan);
+    return __half2float(__ushort_as_half(r)) * 256.0f;
 }
 
 // m16n8k32 E4M3 x E4M3 -> f32 (same fragment layout as the s8 form). Each product of two E4M3 values is exact in
@@ -263,7 +262,7 @@ __device__ __forceinline__ float dot4_e4m3(uint32_t a, uint32_t b, float acc) {
     for (int i = 0; i < 4; ++i) acc = fmaf(e4m3_val((a >> (8 * i)) & 0xff), e4m3_val((b >> (8 * i)) & 0xff), acc);
     return acc;
 }
-__device__ __forceinline__ void mma_16832_e4m3_f32(float& d0, float& d1, float& d2, float& d3, uint32_t a0, uint32_t a1,
+__device__ __forceinline__ void mma_16832_e4m3_f32_emu(float& d0, float& d1, float& d2, float& d3, uint32_t a0, uint32_t a1,
                                                    uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1, float c0,
                                                    float c1, float c2, float c3) {
     const int l = lane_id(), g = l >> 2, t = l & 3;
@@ -457,6 +456,20 @@ __device__ __forceinline__ void bulk_g2s(D dst, S src, N bytes, B bar) {
 }
 __device__ __forceinline__ void fence_async() { __threadfence_block(); }
 
+}  // namespace volta
+
+// ---- dispatch: native HMMA.884 forms (volta_hmma.cuh) unless BASALT_VOLTA_EMU_MMA=1 (debug: shuffle+FMA emulation)
+#include "volta/volta_hmma.cuh"
+namespace volta {
+#if defined(BASALT_VOLTA_EMU_MMA) && BASALT_VOLTA_EMU_MMA
+template <bool BF16, class... A> __device__ __forceinline__ void mma_16816_f32(A&&... a) { mma_16816_f32_emu<BF16>(a...); }
+template <class R, class... A> __device__ __forceinline__ void mma_16816_f16acc(R& d0, R& d1, A&&... a) { mma_16816_f16acc_emu(d0, d1, a...); }
+template <class... A> __device__ __forceinline__ void mma_16832_e4m3_f32(A&&... a) { mma_16832_e4m3_f32_emu(a...); }
+#else
+template <bool BF16, class... A> __device__ __forceinline__ void mma_16816_f32(A&&... a) { ::volta_hmma::mma_16816_f32<BF16>(a...); }
+template <class R, class... A> __device__ __forceinline__ void mma_16816_f16acc(R& d0, R& d1, A&&... a) { ::volta_hmma::mma_16816_f16acc(d0, d1, a...); }
+template <class... A> __device__ __forceinline__ void mma_16832_e4m3_f32(A&&... a) { ::volta_hmma::mma_16832_e4m3_f32(a...); }
+#endif
 }  // namespace volta
 
 #if __CUDA_ARCH__ < 800 || !defined(__CUDA_ARCH__)
