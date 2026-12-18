@@ -108,7 +108,7 @@ __global__ void swiglu_clamped_kernel(const float* g, const float* u, float limi
 constexpr int RD_T = 16, RD_N = 48;
 __device__ __forceinline__ unsigned tf32_of(float f) {
     unsigned r;
-    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(f));
+    r = ::volta::cvt_rna_tf32_f32(f);  /* basalt-volta */
     return r;
 }
 __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,

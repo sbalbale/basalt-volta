@@ -76,7 +76,7 @@ namespace {
 
 __device__ __forceinline__ unsigned tf32_of(float f) {
     unsigned r;
-    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(f));
+    r = ::volta::cvt_rna_tf32_f32(f);  /* basalt-volta */
     return r;
 }
 
