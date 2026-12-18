@@ -94,7 +94,7 @@ __global__ void plan_blocks_kernel(const int32_t* __restrict__ bounds, int n, in
 
 __device__ __forceinline__ float fast_tanh(float x) {
     float r;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    r = tanhf(x);  /* basalt-volta: tanh.approx is sm_75+ */
     return r;
 }
 

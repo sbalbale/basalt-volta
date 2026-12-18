@@ -293,7 +293,7 @@ __device__ __forceinline__ void mbar_arrive_cp_async(uint64_t* b) {
 }
 __device__ __forceinline__ unsigned movmatrix_t(unsigned pair) {
     unsigned v;
-    asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(v) : "r"(pair));
+    v = ::volta::movmatrix_trans(pair);  // basalt-volta
     return v;
 }
 // The 8 x 8 transpose of an accumulator pair, FP32 kept: the two 16-bit halves move separately.  Lane (g, t) holding

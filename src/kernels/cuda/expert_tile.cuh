@@ -62,7 +62,7 @@ __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) 
 
 __device__ __forceinline__ uint64_t evict_first_policy() {
     uint64_t p;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    p = 0;  /* basalt-volta: no L2 cache policies */
     return p;
 }
 // (the 8-byte copy takes no L2 cache hint: the hinted form traps on sm_120)

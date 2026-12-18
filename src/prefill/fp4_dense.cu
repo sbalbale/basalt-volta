@@ -196,7 +196,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
     __syncthreads();
 
     if (threadIdx.x < kProducerThreads) {
-        asm volatile("setmaxnreg.dec.sync.aligned.u32 40;" ::: "memory");
+        /* basalt-volta: no setmaxnreg */
         if (threadIdx.x >= 32) return;
         // the producer warp: every lane keeps the ring's pace (so the lanes can each do a share of the copies and
         // prefetches below), the first lane issues the tensor copies
@@ -279,7 +279,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
         return;
     }
 
-    asm volatile("setmaxnreg.inc.sync.aligned.u32 232;" ::: "memory");
+    /* basalt-volta: no setmaxnreg */
     const int ct = (int) threadIdx.x - kProducerThreads;
     const int lane = ct & 31, warp = ct >> 5;
     const int warp_m = warp >> 1, warp_n = warp & 1;   // token quarter, row half
