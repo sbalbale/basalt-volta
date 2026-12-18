@@ -58,8 +58,8 @@ __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
     ::volta::cp_async((smem_addr(dst)), (const void*) (src), 16);
 }
-__device__ __forceinline__ void cp_commit() { ::volta::cp_async_commit(); }
-template <int N> __device__ __forceinline__ void cp_wait() { ::volta::cp_async_wait(); }
+__device__ __forceinline__ void cp_commit() { ::volta::cp_async_commit(); ::volta::cp_async_wait(); }
+template <int N> __device__ __forceinline__ void cp_wait() { ::volta::cp_async_commit(); ::volta::cp_async_wait(); }
 __device__ __forceinline__ int swa(int rr, int lb) { return rr * kBK + (lb ^ ((rr & 7) << 4)); }
 
 // B's type: E4M3, or E2M1 (a code in bits 5..2 of each byte, the rest zero).
@@ -94,7 +94,7 @@ __global__ void plan_blocks_kernel(const int32_t* __restrict__ bounds, int n, in
 
 __device__ __forceinline__ float fast_tanh(float x) {
     float r;
-    r = tanhf(x);  /* basalt-volta: tanh.approx is sm_75+ */
+    asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
     return r;
 }
 

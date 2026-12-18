@@ -75,7 +75,7 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
             cp16(&sm.k[r][c], kv_head(fa ? (const __half*) far_kv.k : kc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
             cp16(&sm.v[r][c], kv_head(fa ? (const __half*) far_kv.v : vc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
         }
-        ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: cp.async.commit_group; cp.async.wait_group 0; */
+        ::volta::cp_async_commit(); ::volta::cp_async_wait();
         __syncthreads();
 
         // S = Q K^T for the warp's 16 rows and the tile's 32 cells (four 8-cell tiles)

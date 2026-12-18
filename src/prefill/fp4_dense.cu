@@ -196,7 +196,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
     __syncthreads();
 
     if (threadIdx.x < kProducerThreads) {
-        /* basalt-volta: no setmaxnreg */
+        asm volatile("setmaxnreg.dec.sync.aligned.u32 40;" ::: "memory");
         if (threadIdx.x >= 32) return;
         // the producer warp: every lane keeps the ring's pace (so the lanes can each do a share of the copies and
         // prefetches below), the first lane issues the tensor copies
@@ -236,8 +236,8 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                 const int t = token_begin + c * 4;
                 cp16z(sh.gs + c * 4, p.gs + t, min(max(p.tokens - t, 0), 4) * 4);
             }
-            ::volta::cp_async_commit();
-            ::volta::cp_async_wait();
+            ::volta::cp_async_commit(); ::volta::cp_async_wait();
+            ::volta::cp_async_commit(); ::volta::cp_async_wait();
             __syncwarp();
         }
         const int fetch_at = max(first, ktiles - kFetchStages);
@@ -279,7 +279,7 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
         return;
     }
 
-    /* basalt-volta: no setmaxnreg */
+    asm volatile("setmaxnreg.inc.sync.aligned.u32 232;" ::: "memory");
     const int ct = (int) threadIdx.x - kProducerThreads;
     const int lane = ct & 31, warp = ct >> 5;
     const int warp_m = warp >> 1, warp_n = warp & 1;   // token quarter, row half
@@ -556,7 +556,7 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             unsigned short c;
-            ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: { .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16 */   // the first source is the high nibble
+            (c) = (unsigned short) ::volta::cvt_e2m1x2_f32((v[2 * j + 1] * inv), (v[2 * j] * inv));   // the first source is the high nibble
             w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
         }
         *reinterpret_cast<uint2*>(codes + r * (cols / 2) + 8 * b) = make_uint2(w[0], w[1]);

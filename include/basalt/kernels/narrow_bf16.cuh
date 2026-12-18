@@ -21,9 +21,10 @@ namespace basalt::kernels {
 
 /// f16x2 as bf16x2, for values bf16 holds exactly (each half through f32)
 __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
-    unsigned h;
-    ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: { .reg .f16 l, u; .reg .f32 a, b; mov.b32 {l, u}, %1; cvt.f3 */
-    return h;
+    // basalt-volta: each half through f32 to bf16, as the PTX block did
+    const float a = __half2float(__ushort_as_half((unsigned short) (f & 0xffff)));
+    const float b = __half2float(__ushort_as_half((unsigned short) (f >> 16)));
+    return ::volta::cvt_bf16x2_f32(b, a);
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 through f16x2
@@ -63,7 +64,7 @@ __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, un
     unsigned t[4];
     e2m1x8_bf16x2_via_f16(w, t);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(h[i]) : "r"(t[i]), "r"(sc));
+    for (int i = 0; i < 4; ++i) (h[i]) = ::volta::mul_bf16x2((uint32_t) (t[i]), (uint32_t) (sc));
 #endif
 }
 

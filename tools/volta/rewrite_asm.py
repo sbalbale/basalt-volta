@@ -135,6 +135,29 @@ def rewrite_block(t, expr):
             return None
         fn = 'cvt_' + m.group(4) + '_e4m3x2'
         return f'{d0} = ::volta::{fn}((uint32_t) {w} & 0xffff); {d1} = ::volta::{fn}((uint32_t) {w} >> 16);'
+    m = re.fullmatch(r'\{ ?\.reg \.pred (\w+); ?([\w%=]+): ?mbarrier\.try_wait\.parity\.shared(?:::cta)?\.b64 \1, \[(%\d+)\], (%\d+|\d+)(?:, %\d+)?; ?@\1 bra(?:\.uni)? ([\w%=]+); ?bra(?:\.uni)? \2; ?\5: ?\}', t)
+    if m:
+        bar, par = sub(m.group(3)), sub(m.group(4))
+        return None if None in (bar, par) else f'::volta::mbar_wait_parity({bar}, {par});'
+    m = re.fullmatch(r'\{ ?\.reg \.pred (\w+); ?([\w%=]+): ?mbarrier\.try_wait\.parity\.shared(?:::cta)?\.b64 \1, \[(%\d+)\], (%\d+|\d+)(?:, %\d+)?; ?@!\1 bra(?:\.uni)? \2; ?\}', t)
+    if m:
+        bar, par = sub(m.group(3)), sub(m.group(4))
+        return None if None in (bar, par) else f'::volta::mbar_wait_parity({bar}, {par});'
+    m = re.fullmatch(r'\{ ?\.reg \.b8 (\w+); ?cvt\.rn\.satfinite\.e2m1x2\.f32 \1, (%\d+), (%\d+); ?cvt\.u16\.u8 (%\d+), \1; ?\}', t)
+    if m:
+        hi, lo, d = sub(m.group(2)), sub(m.group(3)), sub(m.group(4))
+        return None if None in (hi, lo, d) else f'{d} = (unsigned short) ::volta::cvt_e2m1x2_f32({hi}, {lo});'
+    m = re.fullmatch(r'\{ ?\.reg \.b32 r, z; ?\.reg \.b16 t; ?prmt\.b32 r, (%\d+), 0, 0x4400; ?cvt\.u16\.u32 t, r; ?cvt\.rn\.f16x2\.e4m3x2 (%\d+), t; ?and\.b32 \2, \2, 0x7FFF7FFF; ?mov\.b32 z, 0; ?max\.f16x2 \2, \2, z; ?\}', t)
+    if m:
+        x, d = sub(m.group(1)), sub(m.group(2))
+        return None if None in (x, d) else f'{d} = ::volta::ue4m3_f16x2((uint32_t) {x});'
+    m = re.fullmatch(r'\{ ?\.reg \.b8 (\w+), (\w+), (\w+), (\w+); ?cvt\.rn\.satfinite\.e2m1x2\.f32 \1, (%\d+), (%\d+); ?cvt\.rn\.satfinite\.e2m1x2\.f32 \2, (%\d+), (%\d+); ?cvt\.rn\.satfinite\.e2m1x2\.f32 \3, (%\d+), (%\d+); ?cvt\.rn\.satfinite\.e2m1x2\.f32 \4, (%\d+), (%\d+); ?mov\.b32 (%\d+), \{\1, \2, \3, \4\}; ?\}', t)
+    if m:
+        v = [sub(m.group(k)) for k in range(5, 14)]
+        if None in v:
+            return None
+        parts = ' | '.join(f'(::volta::cvt_e2m1x2_f32({v[2*k]}, {v[2*k+1]}) << {8*k})' for k in range(4))
+        return f'{v[8]} = {parts};'
     return None
 
 
@@ -147,6 +170,8 @@ def rewrite_one(tpl, outs, ins):
         expr['%' + str(k)] = '(' + e + ')'
     if t.startswith('{'):
         return rewrite_block(t, expr)
+    if re.fullmatch(r'(?:cp\.async\.(?:commit_group|wait_group \S+|wait_all) ?; ?)+', t):
+        return '::volta::cp_async_commit(); ::volta::cp_async_wait();'
     if t.count(';') > 1 or not t.endswith(';'):
         return None
     t = t[:-1].strip()
@@ -223,6 +248,9 @@ def rewrite_one(tpl, outs, ins):
             return None
         fn = f'cvt_{m.group(1)}_{m.group(2)}'
         return f'{d} = ::volta::{fn}((uint32_t) {s});'
+    if op == 'mul.rn.bf16x2':
+        d, x, y = sub(a[0]), sub(a[1]), sub(a[2])
+        return None if None in (d, x, y) else f'{d} = ::volta::mul_bf16x2((uint32_t) {x}, (uint32_t) {y});'
     if op == 'cvt.rn.bf16x2.f32':
         d, hi, lo = sub(a[0]), sub(a[1]), sub(a[2])
         if None in (d, hi, lo):
@@ -259,7 +287,7 @@ def rewrite_one(tpl, outs, ins):
     return None
 
 
-NEEDS = re.compile(r'cp\.async|ldmatrix|mma\.sync|mbarrier|cvt\.rn\.(?:satfinite\.)?(?:f16x2|bf16x2|e2m1x2)\.(?:e2m1x2|e4m3x2|f32)|fence\.proxy|elect\.sync|st\.async|redux')
+NEEDS = re.compile(r'mul\.rn\.bf16x2|cp\.async|ldmatrix|mma\.sync|mbarrier|cvt\.rn\.(?:satfinite\.)?(?:f16x2|bf16x2|e2m1x2)\.(?:e2m1x2|e4m3x2|f32)|fence\.proxy|elect\.sync|st\.async|redux')
 
 
 def process(path, dry):

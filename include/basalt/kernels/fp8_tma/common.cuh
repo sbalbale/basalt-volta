@@ -78,7 +78,7 @@ __device__ __forceinline__ unsigned smem_addr(const void* ptr) {
 
 __device__ __forceinline__ std::uint64_t l2_retained_policy() {
     std::uint64_t policy;
-    policy = 0;  /* basalt-volta: no L2 cache policies */
+    asm volatile("createpolicy.fractional.L2::evict_last.L2::evict_unchanged.b64 %0, 1.0;" : "=l"(policy));
     return policy;
 }
 
@@ -145,12 +145,12 @@ __device__ __forceinline__ void cp_async_zfill(void* smem_dst, const void* gmem_
     }
 }
 
-__device__ __forceinline__ void cp_commit() { ::volta::cp_async_commit(); }
+__device__ __forceinline__ void cp_commit() { ::volta::cp_async_commit(); ::volta::cp_async_wait(); }
 
 template <int Groups>
 __device__ __forceinline__ void cp_wait() {
     static_assert(Groups >= 0 && Groups <= 7, "cp_wait group count must fit the PTX immediate");
-    ::volta::cp_async_wait();
+    ::volta::cp_async_commit(); ::volta::cp_async_wait();
 }
 
 __device__ __forceinline__ void cta_mbarrier_init(std::uint64_t* barrier, std::uint32_t arrivals) {
@@ -323,15 +323,10 @@ template <class... KernelArgs, class... CallArgs>
 
 // Every producer CTA must call this at least once or exit. This enables dependent scheduling but does not make
 // producer writes visible to the consumer.
-#ifdef BASALT_VOLTA
-__device__ __forceinline__ void trigger_dependents() {}
-__device__ __forceinline__ void wait_for_dependencies() {}
-#else
 __device__ __forceinline__ void trigger_dependents() { cudaTriggerProgrammaticLaunchCompletion(); }
 
 // Call on every consumer control path before its first access to producer-dependent data.
 __device__ __forceinline__ void wait_for_dependencies() { cudaGridDependencySynchronize(); }
-#endif
 
 // ---- host launch helpers ------------------------------------------------------------------------------------------
 

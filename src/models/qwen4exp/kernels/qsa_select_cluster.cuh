@@ -89,7 +89,7 @@ __device__ __forceinline__ void mbar_expect(uint32_t a, uint32_t bytes) {
     ::volta::mbar_arrive_expect_tx((a), (bytes));
 }
 __device__ __forceinline__ void mbar_wait(uint32_t a) {   // phase 0 of a barrier used once
-    ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: { .reg .pred P1; LAB_WAIT: mbarrier.try_wait.parity.shared:: */
+    ::volta::mbar_wait_parity((a), 0);
 }
 __device__ __forceinline__ uint32_t cl_map32(uint32_t a, unsigned rank) {   // a in CTA `rank`'s shared memory
     uint32_t o;

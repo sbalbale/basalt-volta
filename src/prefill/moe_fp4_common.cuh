@@ -55,8 +55,8 @@ __device__ __forceinline__ void cp_async8(void* dst, const void* src) {
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
     ::volta::cp_async((smem_addr(dst)), (const void*) (src), 16);
 }
-__device__ __forceinline__ void cp_commit() { ::volta::cp_async_commit(); }
-template <int N> __device__ __forceinline__ void cp_wait() { ::volta::cp_async_wait(); }
+__device__ __forceinline__ void cp_commit() { ::volta::cp_async_commit(); ::volta::cp_async_wait(); }
+template <int N> __device__ __forceinline__ void cp_wait() { ::volta::cp_async_commit(); ::volta::cp_async_wait(); }
 
 // the byte of a 64-byte tile row holding logical byte lb of row rr: the four 16-byte chunks rotate with the row so
 // that eight rows of an ldmatrix read different banks

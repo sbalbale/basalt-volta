@@ -122,7 +122,7 @@ __global__ void __launch_bounds__(32 * kCdW) ctrl_down_prompt_kernel(const float
             const int r = q / (kCdK / 8), k8 = (q % (kCdK / 8)) * 8;
             cp16_cg(&ws[buf][r][k8], w_down + (size_t) min(nb + r, rank - 1) * w_ld + w_col0 + k0 + k8);
         }
-        ::volta::cp_async_commit();
+        ::volta::cp_async_commit(); ::volta::cp_async_wait();
     };
 
     float acc_d[2][4] = {}, acc_m[2][4] = {};
@@ -133,9 +133,9 @@ __global__ void __launch_bounds__(32 * kCdW) ctrl_down_prompt_kernel(const float
         for (int kc = 0; kc < nkc; ++kc) {
             if (kc + 1 < nkc) {
                 load_stage((kc + 1) & 1, xsrc, w_col0, kc + 1);
-                ::volta::cp_async_wait();
+                ::volta::cp_async_commit(); ::volta::cp_async_wait();
             } else {
-                ::volta::cp_async_wait();
+                ::volta::cp_async_commit(); ::volta::cp_async_wait();
             }
             __syncthreads();
             const int buf = kc & 1;
@@ -232,7 +232,7 @@ ctrl_up_blend_prompt_kernel(const float* __restrict__ dest, const float* __restr
                 cp16_cg(&wg[r][k8], w_gf + (size_t) (c0 + r) * rank + k0 + k8);
                 cp16_cg(&wf[r][k8], w_gf + (size_t) (kWidth + c0 + r) * rank + k0 + k8);
             }
-            ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: cp.async.commit_group; cp.async.wait_group 0; */
+            ::volta::cp_async_commit(); ::volta::cp_async_wait();
         } else {
             for (int q = tid; q < kCuT * (kCuK / 4); q += 32 * kCuW) {
                 const int r = q / (kCuK / 4), k4 = (q % (kCuK / 4)) * 4;

@@ -180,8 +180,8 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
         if constexpr (BF16) {   // the tile's token scales, a 16-byte piece a lane, while the first stages come in
             const int t = tok0 + (int) threadIdx.x * 4;
             cp16z(scale_s + threadIdx.x * 4, p.a_scale + t, min(max(p.ntok - t, 0), 4) * 4);
-            ::volta::cp_async_commit();
-            ::volta::cp_async_wait();
+            ::volta::cp_async_commit(); ::volta::cp_async_wait();
+            ::volta::cp_async_commit(); ::volta::cp_async_wait();
             __syncwarp();
         }
         const bool add = BF16 && p.epi == (int) Epilogue::AddBf16;

@@ -140,11 +140,11 @@ __device__ __forceinline__ void cp_async16_z(void* dst, const void* src, int byt
     ::volta::cp_async((smem_u32(dst)), (const void*) (src), 16, (bytes));
 }
 
-__device__ __forceinline__ void cp_commit() { ::volta::cp_async_commit(); }
+__device__ __forceinline__ void cp_commit() { ::volta::cp_async_commit(); ::volta::cp_async_wait(); }
 
 template <int N>
 __device__ __forceinline__ void cp_wait() {
-    ::volta::cp_async_wait();
+    ::volta::cp_async_commit(); ::volta::cp_async_wait();
 }
 
 // c += A (16 heads x 64 dims, E2M1 + UE8M0 scale per 32) * B (64 dims x 8 keys, same format).
@@ -158,7 +158,7 @@ __device__ __forceinline__ void mma16864_mxfp4(float c[4], const uint32_t a[4], 
 // Pack 8 scaled floats into 8 consecutive E2M1 nibbles (even index in the low nibble, matching cache_rows.cuh).
 __device__ __forceinline__ uint32_t pack_e2m1x8(float4 f0, float4 f1, float inv_s) {
     uint32_t out;
-    ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: { .reg .b8 b0, b1, b2, b3; cvt.rn.satfinite.e2m1x2.f32 b0, % */
+    (out) = (::volta::cvt_e2m1x2_f32((f0.y * inv_s), (f0.x * inv_s)) << 0) | (::volta::cvt_e2m1x2_f32((f0.w * inv_s), (f0.z * inv_s)) << 8) | (::volta::cvt_e2m1x2_f32((f1.y * inv_s), (f1.x * inv_s)) << 16) | (::volta::cvt_e2m1x2_f32((f1.w * inv_s), (f1.z * inv_s)) << 24);
     return out;
 }
 

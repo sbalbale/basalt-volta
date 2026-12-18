@@ -283,7 +283,7 @@ __device__ __forceinline__ void mbar_init(uint64_t* b, unsigned count) {
     ::volta::mbar_init((smem_addr(b)), (count));
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, unsigned parity) {
-    ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: { .reg .pred done; wait_%=: mbarrier.try_wait.parity.shared: */
+    ::volta::mbar_wait_parity((smem_addr(b)), (parity));
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
     ::volta::mbar_arrive((smem_addr(b)));
@@ -293,16 +293,7 @@ __device__ __forceinline__ void mbar_arrive_cp_async(uint64_t* b) {
 }
 __device__ __forceinline__ unsigned movmatrix_t(unsigned pair) {
     unsigned v;
-#ifdef BASALT_VOLTA
-    {
-        const int l = threadIdx.x & 31, g = l >> 2, t = l & 3;
-        const unsigned x0 = __shfl_sync(0xffffffffu, pair, 8 * t + g / 2), x1 = __shfl_sync(0xffffffffu, pair, 8 * t + 4 + g / 2);
-        const unsigned sh = (g & 1) ? 16 : 0;
-        v = ((x0 >> sh) & 0xffffu) | (((x1 >> sh) & 0xffffu) << 16);
-    }
-#else
     asm("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;" : "=r"(v) : "r"(pair));
-#endif
     return v;
 }
 // The 8 x 8 transpose of an accumulator pair, FP32 kept: the two 16-bit halves move separately.  Lane (g, t) holding

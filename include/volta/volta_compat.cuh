@@ -262,6 +262,18 @@ __device__ __forceinline__ uint32_t cvt_bf16x2_e4m3x2(uint32_t b) {
     const __nv_bfloat162 h = __floats2bfloat162_rn(e4m3_val(b & 0xff), e4m3_val((b >> 8) & 0xff));
     return *(const uint32_t*) &h;
 }
+// NVFP4's UE4M3 scale as |e4m3(low byte)| in both f16 halves, NaN (0x7f) as 0 (expert_tile.cuh's ue4m3_f16x2)
+__device__ __forceinline__ uint32_t ue4m3_f16x2(uint32_t x) {
+    float v = fabsf(e4m3_val(x & 0xff));
+    if (!(v == v)) v = 0.f;
+    const __half2 h = __floats2half2_rn(v, v);
+    return *(const uint32_t*) &h;
+}
+// bf16x2 product, rounded once to bf16 (bf16 x bf16 is exact in f32, so this matches mul.rn.bf16x2)
+__device__ __forceinline__ uint32_t mul_bf16x2(uint32_t a, uint32_t b) {
+    const __nv_bfloat162 h = __floats2bfloat162_rn(lo_bf16(a) * lo_bf16(b), hi_bf16(a) * hi_bf16(b));
+    return *(const uint32_t*) &h;
+}
 // cvt.rn.bf16x2.f32 d, hi, lo
 __device__ __forceinline__ uint32_t cvt_bf16x2_f32(float hi, float lo) {
     const __nv_bfloat162 h = __floats2bfloat162_rn(lo, hi);

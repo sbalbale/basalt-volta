@@ -81,7 +81,7 @@ __device__ __forceinline__ void e2m1_block(const float* x, float inv, uint32_t* 
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         unsigned short c;
-        ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: { .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16 */
+        (c) = (unsigned short) ::volta::cvt_e2m1x2_f32((x[j + 8] * inv), (x[j] * inv));
         w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
     }
 }
@@ -212,7 +212,7 @@ __global__ void quantize_kernel(const XT* __restrict__ x, const int32_t* __restr
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 unsigned short c;
-                ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: { .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16 */
+                (c) = (unsigned short) ::volta::cvt_e2m1x2_f32((v[j + 8]), (v[j]));
                 w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
             }
         }

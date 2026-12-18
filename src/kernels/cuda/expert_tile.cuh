@@ -62,7 +62,7 @@ __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) 
 
 __device__ __forceinline__ uint64_t evict_first_policy() {
     uint64_t p;
-    p = 0;  /* basalt-volta: no L2 cache policies */
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
     return p;
 }
 // (the 8-byte copy takes no L2 cache hint: the hinted form traps on sm_120)
@@ -73,9 +73,9 @@ __device__ __forceinline__ void cp_async8(void* dst, const void* src, uint64_t p
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
     ::volta::cp_async((smem_u32(dst)), (const void*) (src), 16);
 }
-__device__ __forceinline__ void cp_commit() { ::volta::cp_async_commit(); }
+__device__ __forceinline__ void cp_commit() { ::volta::cp_async_commit(); ::volta::cp_async_wait(); }
 template<int N>
-__device__ __forceinline__ void cp_wait() { ::volta::cp_async_wait(); }
+__device__ __forceinline__ void cp_wait() { ::volta::cp_async_commit(); ::volta::cp_async_wait(); }
 
 template<bool BF>
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
@@ -92,7 +92,7 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
 // the max with 0 (max takes the other operand of a NaN).
 __device__ __forceinline__ uint32_t ue4m3_f16x2(uint32_t x) {
     uint32_t d;
-    ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: { .reg .b32 r, z; .reg .b16 t; prmt.b32 r, %1, 0, 0x4400; cv */
+    (d) = ::volta::ue4m3_f16x2((uint32_t) (x));
     return d;
 }
 // MXFP8's UE8M0 block scale (0xFF as 0, 0 as 2^-127)
