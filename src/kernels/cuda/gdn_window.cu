@@ -1,3 +1,4 @@
+#include <algorithm>
 // src/kernels/cuda/gdn_window.cu - see include/basalt/kernels/gdn_window.hpp: the recurrence stage.
 //
 // Built with the flags of verify_kernels.cu, whose kernels it fuses: gdn_conv_l2_multi (conv1d + SiLU + q/k L2
@@ -862,20 +863,25 @@ void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream);
 // gated norm after it. a.o is a grow-only scratch when the caller gave none; it is sized before any graph capture by
 // the first eager window, and a capture that would need more stops with a message.
 static float* volta_rec_scratch(size_t floats, cudaStream_t s) {
+    // basalt-volta: grow-only scratch for the split path's per-token outputs. A buffer a captured graph may use is never
+    // freed (graphs keep their pointers); during capture the allocation runs in relaxed capture mode, which allows it.
     static float* buf = nullptr;
     static size_t cap = 0;
     if (floats <= cap) return buf;
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(s, &st);
-    if (st != cudaStreamCaptureStatusNone) {
-        basalt::log::error("basalt", "dec_gdn_rec (volta): scratch too small during graph capture");
-        std::exit(1);
+    const bool capturing = st != cudaStreamCaptureStatusNone;
+    if (!capturing && buf) {
+        cudaStreamSynchronize(s);
+        cudaFree(buf);
     }
-    cudaDeviceSynchronize();
-    if (buf) cudaFree(buf);
-    cap = floats * 2;
-    if (cudaMalloc(&buf, cap * sizeof(float)) != cudaSuccess) {
-        basalt::log::error("basalt", "dec_gdn_rec (volta): scratch allocation failed");
+    cap = std::max(floats * 2, (size_t) 1 << 22);   // at least 16 MiB
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    cudaThreadExchangeStreamCaptureMode(&mode);
+    const cudaError_t e = cudaMalloc(&buf, cap * sizeof(float));
+    cudaThreadExchangeStreamCaptureMode(&mode);
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "dec_gdn_rec (volta): scratch allocation failed (%s)", cudaGetErrorString(e));
         std::exit(1);
     }
     return buf;
