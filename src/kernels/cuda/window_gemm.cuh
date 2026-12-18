@@ -93,7 +93,7 @@ __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
 }
 __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
     unsigned d;
-    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
+    d = ::volta::mul_bf16x2(a, b);  // basalt-volta
     return d;
 }
 __device__ __forceinline__ uint4 ld_nc16(const void* p) {
