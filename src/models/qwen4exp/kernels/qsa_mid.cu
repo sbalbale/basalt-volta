@@ -3,6 +3,7 @@
 // Its own translation unit: dense_tc.cu's device code without its host side.  Built WITHOUT fast math, like it.
 #define FZ_DEV_ONLY
 #include "dense_tc.cu"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
 #include "smem_opt_in.cuh"
 
@@ -45,16 +46,15 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
         const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % NS));
         const uint32_t bytes = (uint32_t) ((16 * row_bytes + 15) & ~15);
         if (lane == 0) {
-            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"(bytes) : "memory");
-            asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-                         ::"r"(sb), "l"(w + (size_t) tile * tb), "r"(bytes), "r"(bb) : "memory");
+            ::volta::mbar_arrive_expect_tx((bb), (bytes));
+            ::volta::bulk_g2s((sb), (const void*) (w + (size_t) tile * tb), (bytes), (bb));
         }
     };
     if (wp == 0) {
         if (lane == 0) {
             for (int q = 0; q < NS; ++q)
-                asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"((uint32_t) __cvta_generic_to_shared(bar + q)));
-            asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+                ::volta::mbar_init(((uint32_t) __cvta_generic_to_shared(bar + q)), 1);
+            ::volta::fence_async();
         }
         __syncwarp();
         for (int i = 0; i < NS && i < mine; ++i) issue(i);
@@ -75,8 +75,7 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
             uint32_t done = 0;
             const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i % NS)), par = (uint32_t) (i / NS) & 1u;
             do {
-                asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
-                             " selp.u32 %0, 1, 0, p;\n}" : "=r"(done) : "r"(bb), "r"(par) : "memory");
+                (done) = ::volta::mbar_try_wait_parity((bb), (par));
             } while (!done);
         }
         const uint8_t* slot = slots + (size_t) (i % NS) * ts;
@@ -113,7 +112,7 @@ __device__ __forceinline__ void qproj_half_block(int blk, int nblk, int half, bo
         if (!early && i == mine - 1) pdl_launch_dependents();
         __syncthreads();   // the slot is read and the warp sums are in
         if (wp == 0 && i + NS < mine) {
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            ::volta::fence_async();
             issue(i + NS);
         }
         if (tid < 16 * kMaxCols) {

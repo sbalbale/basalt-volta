@@ -5,6 +5,7 @@
 // from zero is the block's exact dot product up to its fp32 accumulation.
 
 #include <cuda_bf16.h>
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
@@ -58,15 +59,11 @@ __device__ __forceinline__ uint32_t e4m3x2_half2(uint32_t w) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 /// d = a b + c on mma.m16n8k16 with f16 operands and fp32 accumulation.
 __device__ __forceinline__ void mma_f16_k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, const float (&c)[4]) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
-        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
+    ::volta::mma_16816_f32<false>((d[0]), (d[1]), (d[2]), (d[3]), (uint32_t) (a[0]), (uint32_t) (a[1]), (uint32_t) (a[2]), (uint32_t) (a[3]), (uint32_t) (b0), (uint32_t) (b1), (c[0]), (c[1]), (c[2]), (c[3]));
 }
 /// d = a b + c on mma.m16n8k16 with bf16 operands and fp32 accumulation.
 __device__ __forceinline__ void mma_bf16_k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, const float (&c)[4]) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
-        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
+    ::volta::mma_16816_f32<true>((d[0]), (d[1]), (d[2]), (d[3]), (uint32_t) (a[0]), (uint32_t) (a[1]), (uint32_t) (a[2]), (uint32_t) (a[3]), (uint32_t) (b0), (uint32_t) (b1), (c[0]), (c[1]), (c[2]), (c[3]));
 }
 #endif
 

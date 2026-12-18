@@ -13,6 +13,7 @@
 // streams at a third of the rate: the copy engine's per-request cost.)
 
 #include "kernels/cuda/expert_tile.cuh"
+#include "volta/volta_compat.cuh"  // basalt-volta
 
 namespace basalt::kernels::xt {
 
@@ -43,29 +44,25 @@ struct TmaCfg {
 namespace tma {
 
 __device__ __forceinline__ void bar_init(uint64_t* b, uint32_t n) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(n) : "memory");
+    ::volta::mbar_init((smem_u32(b)), (n));
 }
 __device__ __forceinline__ void bar_wait(uint64_t* b, uint32_t phase) {
-    asm volatile("{\n.reg .pred done;\nwait_%=:\n"
-                 "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
-                 "@done bra end_%=;\nbra wait_%=;\nend_%=:\n}\n" ::"r"(smem_u32(b)), "r"(phase), "r"(0x989680u)
-                 : "memory");
+    ::volta::mbar_wait_parity((smem_u32(b)), (phase));
 }
 __device__ __forceinline__ void bar_arrive(uint64_t* b) {
-    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_u32(b)) : "memory");
+    ::volta::mbar_arrive((smem_u32(b)));
 }
 // the barrier's arrival once every cp.async this thread issued has landed (counted in the barrier's arrivals)
 __device__ __forceinline__ void cp_arrive(uint64_t* b) {
-    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_u32(b)) : "memory");
+    ::volta::mbar_arrive((smem_u32(b)));
 }
 // a stage's generic-proxy reads ordered before its async-proxy refill
-__device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+__device__ __forceinline__ void fence_reads() { ::volta::fence_async(); }
 __device__ __forceinline__ void bar_expect_tx(uint64_t* b, uint32_t bytes) {
-    asm volatile("mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(bytes) : "memory");
+    ::volta::mbar_expect_tx((smem_u32(b)), (bytes));
 }
 __device__ __forceinline__ void bulk_g2s(void* dst, const void* src, uint32_t bytes, uint64_t* b, uint64_t pol) {
-    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
-                 ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(b)), "l"(pol) : "memory");
+    ::volta::bulk_g2s((smem_u32(dst)), (const void*) (src), (bytes), (smem_u32(b)));
 }
 
 /// One consumer warp's products of one item: acc over the item's KC stages (from stage s), freeing each stage.
@@ -293,7 +290,7 @@ __device__ __forceinline__ void init_bars(uint64_t* full, uint64_t* empty) {
             bar_init(full + s, 32 * C::PW + 1);   // the producer lanes' copies and the header
             bar_init(empty + s, C::CW);
         }
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        ::volta::fence_async();
     }
 }
 

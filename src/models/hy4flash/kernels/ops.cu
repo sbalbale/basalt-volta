@@ -1,6 +1,7 @@
 // src/models/hy4flash/kernels/ops.cu - the sigmoid gate, small products, the stream fill and the Engram apply of
 // Hy4-flash.
 #include "basalt/kernels/dp4a.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
@@ -143,7 +144,7 @@ __device__ void l2_read_ahead_block(const L2Ranges& r, uint32_t* mark, uint32_t 
             const uint64_t take = min(min(o1 - o, r.n[i] - ro), (uint64_t) 32768);
             const char* src = (const char*) r.p[i] + ro;
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
-            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) take) : "memory");
+            /* volta: no L2 prefetch */;
 #endif   // an sm_89 peer build: the main card's read-ahead never runs there
             last = src + take - 16;
             o += take;

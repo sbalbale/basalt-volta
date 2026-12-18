@@ -4,6 +4,7 @@
 #pragma once
 
 #include "attn_mma.cuh"
+#include "volta/volta_compat.cuh"  // basalt-volta
 
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
@@ -78,7 +79,7 @@ __device__ __forceinline__ int wrap_cap(int key, int cap, bool pow2) {
 
 __device__ __forceinline__ void attn_cp16(void* dst, const void* src, bool ok) {
     const unsigned sa = (unsigned) __cvta_generic_to_shared(dst);
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;" ::"r"(sa), "l"(src), "r"(ok ? 16 : 0) : "memory");
+    ::volta::cp_async((sa), (const void*) (src), 16, (ok ? 16 : 0));
 }
 
 // 8 cache values as fp32 from 16 bytes of fp16 (or the first 8 of 16 bytes of E4M3, `hi` picking the other 8)
@@ -197,7 +198,7 @@ using attn_mma::ldsm_x4;
 using attn_mma::mma16816;
 __device__ __forceinline__ void ldsm_x2_t(unsigned& r0, unsigned& r1, const void* p) {
     const unsigned a = static_cast<unsigned>(__cvta_generic_to_shared(p));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1},[%2];" : "=r"(r0), "=r"(r1) : "r"(a));
+    ::volta::ldmatrix_x2<true>((r0), (r1), (a));
 }
 
 // Convert 8 E4M3 bytes (packed in uint2) to 8 fp16 values (uint4) via hardware cvt.rn.f16x2.e4m3x2.

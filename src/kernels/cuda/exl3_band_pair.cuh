@@ -5,6 +5,7 @@
 #pragma once
 
 #include "exl3_rows.cuh"
+#include "volta/volta_compat.cuh"  // basalt-volta
 
 #include "basalt/kernels/pdl.hpp"
 
@@ -20,7 +21,7 @@ namespace {
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const unsigned smem_addr = (unsigned) __cvta_generic_to_shared(smem_ptr);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
+    ::volta::cp_async((smem_addr), (const void*) (glob_ptr), 16);
 #else
     *(uint4*) smem_ptr = __ldg((const uint4*) glob_ptr);
 #endif
@@ -28,14 +29,14 @@ __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_
 
 __device__ __forceinline__ void cp_async_commit() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    ::volta::cp_async_commit();
 #endif
 }
 
 template<int N_WAIT>
 __device__ __forceinline__ void cp_async_wait() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
+    ::volta::cp_async_wait();
 #endif
 }
 

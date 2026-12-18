@@ -3,6 +3,7 @@
 #pragma once
 
 #include "mla_dsa_common.cuh"
+#include "volta/volta_compat.cuh"  // basalt-volta
 
 #include "basalt/kernels/pdl.hpp"
 
@@ -121,15 +122,11 @@ __device__ __forceinline__ int swiz_idx128(int row, int col8) {
 
 __device__ __forceinline__ void ldsm4_idx(uint32_t d[4], const void* p) {
     const uint32_t a = (uint32_t) __cvta_generic_to_shared(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a));
+    ::volta::ldmatrix_x4<false>((d[0]), (d[1]), (d[2]), (d[3]), (a));
 }
 
 __device__ __forceinline__ void mma16816_bf16(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    ::volta::mma_16816_f32<true>((c[0]), (c[1]), (c[2]), (c[3]), (uint32_t) (a[0]), (uint32_t) (a[1]), (uint32_t) (a[2]), (uint32_t) (a[3]), (uint32_t) (b0), (uint32_t) (b1), (c[0]), (c[1]), (c[2]), (c[3]));
 }
 
 __device__ __forceinline__ uint4 f8_to_bf16x8(const float k[8]) {

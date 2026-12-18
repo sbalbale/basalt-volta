@@ -18,6 +18,7 @@
 // for the k of a half-block: mma k index 16h + 4t + j stands for weight (and activation) 16h + t + 4j.  The
 // activations are stored in it (perm32), and a lane's two B registers (h = 0 and 1) are adjacent: one 8-byte load.
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -169,20 +170,16 @@ __global__ void place_kernel(const int32_t* __restrict__ ids, int64_t n, int k, 
 // ---- the expert products
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
-                 "l"(src));
+    ::volta::cp_async(((unsigned) __cvta_generic_to_shared(dst)), (const void*) (src), 16);
 }
 __device__ __forceinline__ void cp4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
-                 "l"(src));
+    ::volta::cp_async(((unsigned) __cvta_generic_to_shared(dst)), (const void*) (src), 4);
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+__device__ __forceinline__ void cp_commit() { ::volta::cp_async_commit(); }
+template <int N> __device__ __forceinline__ void cp_wait() { ::volta::cp_async_wait(); }
 // d = A (16 x 32 s8, row) * B (32 x 8 s8, col), int32, from zero
 __device__ __forceinline__ void mma_s8(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
-        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
+    ::volta::mma_16832_s32<false>((d[0]), (d[1]), (d[2]), (d[3]), (uint32_t) (a[0]), (uint32_t) (a[1]), (uint32_t) (a[2]), (uint32_t) (a[3]), (uint32_t) (b0), (uint32_t) (b1), (0), (0), (0), (0));
 }
 #endif
 

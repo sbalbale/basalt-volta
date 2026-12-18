@@ -10,6 +10,7 @@
 // scale last.  Logical warp w = 4 q + h owns blocks 16 c + 4 h .. + 3 of the 512-value chunks c = q, q + Q, .. (Q = 2
 // at K = 2048, the pair kernel; 6 at K = 4096, the one-matrix kernel's 24 logical warps).
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
@@ -154,24 +155,20 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
 // each block is one m16n8k32 per fragment.  The dot leaves the MMA biased by 1.5 * 2^23 (its accumulator input), so the
 // float it is in is one subtraction away and exact (|dot| <= 32 * 127 * 127 < 2^22).
 __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    ::volta::mma_16832_s32<false>((c[0]), (c[1]), (c[2]), (c[3]), (uint32_t) (a[0]), (uint32_t) (a[1]), (uint32_t) (a[2]), (uint32_t) (a[3]), (uint32_t) (b0), (uint32_t) (b1), (c[0]), (c[1]), (c[2]), (c[3]));
 }
 __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
     const unsigned a = (unsigned) __cvta_generic_to_shared(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+    ::volta::ldmatrix_x4<false>((r[0]), (r[1]), (r[2]), (r[3]), (a));
 }
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+    ::volta::cp_async(((unsigned) __cvta_generic_to_shared(dst)), (const void*) (src), 16);
 }
 __device__ __forceinline__ void cp16z(void* dst, const void* src, bool valid) {   // zero-filled when !valid
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-                 :: "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(valid ? 16 : 0));
+    ::volta::cp_async(((unsigned) __cvta_generic_to_shared(dst)), (const void*) (src), 16, (valid ? 16 : 0));
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
+__device__ __forceinline__ void cp_commit() { ::volta::cp_async_commit(); }
+template <int N> __device__ __forceinline__ void cp_wait() { ::volta::cp_async_wait(); }
 
 constexpr int kMmaWideFrom = 8;   // windows of more columns take the tensor-core form
 constexpr int kMmaBias = 0x4B400000;   // 1.5 * 2^23 as a float's bits

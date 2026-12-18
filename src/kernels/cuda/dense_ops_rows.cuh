@@ -3,6 +3,7 @@
 #pragma once
 
 #include "dense_ops_common.cuh"
+#include "volta/volta_compat.cuh"  // basalt-volta
 
 #include "basalt/kernels/pdl.hpp"
 
@@ -129,12 +130,8 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
 #pragma unroll
         for (int j = 0; j < RD_N / 8; ++j) {
             const unsigned wv = *reinterpret_cast<const unsigned*>(wr[j] + k);
-            asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                         : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
-                         : "r"(l0), "r"(l1), "r"(l2), "r"(l3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
-            asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                         : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
-                         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
+            ::volta::mma_1688_tf32((acc[j][0]), (acc[j][1]), (acc[j][2]), (acc[j][3]), (uint32_t) (l0), (uint32_t) (l1), (uint32_t) (l2), (uint32_t) (l3), (uint32_t) (wv << 16), (uint32_t) (wv & 0xFFFF0000u), (acc[j][0]), (acc[j][1]), (acc[j][2]), (acc[j][3]));
+            ::volta::mma_1688_tf32((acc[j][0]), (acc[j][1]), (acc[j][2]), (acc[j][3]), (uint32_t) (a0), (uint32_t) (a1), (uint32_t) (a2), (uint32_t) (a3), (uint32_t) (wv << 16), (uint32_t) (wv & 0xFFFF0000u), (acc[j][0]), (acc[j][1]), (acc[j][2]), (acc[j][3]));
         }
     }
 #pragma unroll
@@ -152,7 +149,7 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
 // Each output runs the kernel above's chain (the same tf32 terms and mma steps in k order), so the results are the same bits.
 constexpr int RT_W = 4, RT_KC = 128, RT_XS = RT_KC + 8, RT_WS = RT_KC + 8;
 __device__ __forceinline__ void rt_cp16(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+    ::volta::cp_async(((unsigned) __cvta_generic_to_shared(dst)), (const void*) (src), 16);
 }
 __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                                                         float* __restrict__ y, int64_t T, int64_t N, int64_t K) {
@@ -173,16 +170,16 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
             const int r = q / (RT_KC / 8), k8 = (q % (RT_KC / 8)) * 8;
             rt_cp16(&ws[buf][r][k8], w + min(nb + r, N - 1) * K + k0 + k8);
         }
-        asm volatile("cp.async.commit_group;\n" ::);
+        ::volta::cp_async_commit();
     };
     float acc[4] = {};
     load(0, 0);
     for (int kc = 0; kc < nkc; ++kc) {
         if (kc + 1 < nkc) {
             load((kc + 1) & 1, kc + 1);
-            asm volatile("cp.async.wait_group 1;\n" ::);
+            ::volta::cp_async_wait();
         } else {
-            asm volatile("cp.async.wait_group 0;\n" ::);
+            ::volta::cp_async_wait();
         }
         __syncthreads();
         const int buf = kc & 1;
@@ -197,12 +194,8 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
                 const unsigned a0 = tf32_of(fa.x), a1 = tf32_of(fb.x), a2 = tf32_of(fa.y), a3 = tf32_of(fb.y);
                 const unsigned l0 = tf32_of(fa.x - __uint_as_float(a0)), l1 = tf32_of(fb.x - __uint_as_float(a1));
                 const unsigned l2 = tf32_of(fa.y - __uint_as_float(a2)), l3 = tf32_of(fb.y - __uint_as_float(a3));
-                asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                             : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-                             : "r"(l0), "r"(l1), "r"(l2), "r"(l3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
-                asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                             : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
+                ::volta::mma_1688_tf32((acc[0]), (acc[1]), (acc[2]), (acc[3]), (uint32_t) (l0), (uint32_t) (l1), (uint32_t) (l2), (uint32_t) (l3), (uint32_t) (wv << 16), (uint32_t) (wv & 0xFFFF0000u), (acc[0]), (acc[1]), (acc[2]), (acc[3]));
+                ::volta::mma_1688_tf32((acc[0]), (acc[1]), (acc[2]), (acc[3]), (uint32_t) (a0), (uint32_t) (a1), (uint32_t) (a2), (uint32_t) (a3), (uint32_t) (wv << 16), (uint32_t) (wv & 0xFFFF0000u), (acc[0]), (acc[1]), (acc[2]), (acc[3]));
             }
         }
         __syncthreads();
@@ -252,22 +245,22 @@ f32_rows_dot_cpasync_kernel(const float* __restrict__ x, const float* __restrict
     const int preload = min(ST - 1, n_stages);
     for (int stg = 0; stg < preload; ++stg) {
         issue_stage(stg, stg);
-        asm volatile("cp.async.commit_group;" ::: "memory");
+        ::volta::cp_async_commit();
     }
 
     float acc[RT][RN] = {};
     for (int stg = 0; stg < n_stages; ++stg) {
         const int cur = stg % ST;
         const int rem_after = min(ST - 2, (n_stages - 1) - stg);
-        if (rem_after == 2) asm volatile("cp.async.wait_group 2;" ::: "memory");
-        else if (rem_after == 1) asm volatile("cp.async.wait_group 1;" ::: "memory");
-        else asm volatile("cp.async.wait_group 0;" ::: "memory");
+        if (rem_after == 2) ::volta::cp_async_wait();
+        else if (rem_after == 1) ::volta::cp_async_wait();
+        else ::volta::cp_async_wait();
         __syncthreads();
 
         if (stg + (ST - 1) < n_stages) {
             const int nxt = (stg + ST - 1) % ST;
             issue_stage(nxt, stg + ST - 1);
-            asm volatile("cp.async.commit_group;" ::: "memory");
+            ::volta::cp_async_commit();
         }
 
 #pragma unroll
@@ -419,9 +412,7 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
 #pragma unroll
                     for (int j = 0; j < GP_NF; ++j) {
                         const unsigned b0 = step ? wv[j].z : wv[j].x, b1 = step ? wv[j].w : wv[j].y;
-                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                                     : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
-                                     : "r"(h0), "r"(h1), "r"(h2), "r"(h3), "r"(b0), "r"(b1));
+                        ::volta::mma_16816_f32<true>((acc[j][0]), (acc[j][1]), (acc[j][2]), (acc[j][3]), (uint32_t) (h0), (uint32_t) (h1), (uint32_t) (h2), (uint32_t) (h3), (uint32_t) (b0), (uint32_t) (b1), (acc[j][0]), (acc[j][1]), (acc[j][2]), (acc[j][3]));
                     }
                     continue;
                 }
@@ -436,12 +427,8 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
 #pragma unroll
                 for (int j = 0; j < GP_NF; ++j) {
                     const unsigned b0 = step ? wv[j].z : wv[j].x, b1 = step ? wv[j].w : wv[j].y;
-                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                                 : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
-                                 : "r"(lo0), "r"(lo1), "r"(lo2), "r"(lo3), "r"(b0), "r"(b1));
-                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                                 : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
-                                 : "r"(hi0), "r"(hi1), "r"(hi2), "r"(hi3), "r"(b0), "r"(b1));
+                    ::volta::mma_16816_f32<true>((acc[j][0]), (acc[j][1]), (acc[j][2]), (acc[j][3]), (uint32_t) (lo0), (uint32_t) (lo1), (uint32_t) (lo2), (uint32_t) (lo3), (uint32_t) (b0), (uint32_t) (b1), (acc[j][0]), (acc[j][1]), (acc[j][2]), (acc[j][3]));
+                    ::volta::mma_16816_f32<true>((acc[j][0]), (acc[j][1]), (acc[j][2]), (acc[j][3]), (uint32_t) (hi0), (uint32_t) (hi1), (uint32_t) (hi2), (uint32_t) (hi3), (uint32_t) (b0), (uint32_t) (b1), (acc[j][0]), (acc[j][1]), (acc[j][2]), (acc[j][3]));
                 }
             }
         }

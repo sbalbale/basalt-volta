@@ -25,7 +25,7 @@
 #define GGML_COMMON_IMPL_CUDA
 #include "basalt/ggml/ggml_common.h"
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800 && !defined(BASALT_VOLTA)
 #error "the MMQ kernels are built for compute capability 8.0 / 8.6 / 8.9 (an older peer) and 12.0 only"
 #endif
 
@@ -80,13 +80,13 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
 // Below sm_90 (an Ada peer tier) the intrinsics lower to griddepcontrol, which does not exist there: both
 // become no-ops and the host side launches these kernels the plain way.
 static __device__ __forceinline__ void ggml_cuda_pdl_sync() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+#if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900) && !defined(BASALT_VOLTA)
     cudaGridDependencySynchronize();
 #endif
 }
 
 static __device__ __forceinline__ void ggml_cuda_pdl_lc() {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+#if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900) && !defined(BASALT_VOLTA)
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }

@@ -62,13 +62,13 @@ __device__ __forceinline__ float swiglu_cap(float g, float u, float4 s, float cg
     float gc = g;
     if (cg > 0.0f) {
         float tg;
-        asm("tanh.approx.f32 %0, %1;" : "=f"(tg) : "f"(g * inv_cg));
+        tg = tanhf(g * inv_cg);  /* basalt-volta: tanh.approx is sm_75+ */
         gc = cg * tg;
     }
     float uc = u;
     if (cu > 0.0f) {
         float tu;
-        asm("tanh.approx.f32 %0, %1;" : "=f"(tu) : "f"(u * inv_cu));
+        tu = tanhf(u * inv_cu);  /* basalt-volta: tanh.approx is sm_75+ */
         uc = cu * tu;
     }
     float t, e, d, sig;

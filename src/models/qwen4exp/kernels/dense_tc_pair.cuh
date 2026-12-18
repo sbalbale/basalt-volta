@@ -3,6 +3,7 @@
 #pragma once
 
 #include "dense_tc_dot.cuh"
+#include "volta/volta_compat.cuh"  // basalt-volta
 
 #include "basalt/kernels/pdl.hpp"
 
@@ -146,14 +147,13 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         const uint32_t bytes = (uint32_t) ((rows * row_bytes + 15) & ~15);
         const uint32_t sb = (uint32_t) __cvta_generic_to_shared(slots + (size_t) (i & 1) * slot_bytes);
         const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i & 1));
-        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bb), "r"(bytes) : "memory");
-        asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-                     ::"r"(sb), "l"(m.w + (size_t) lt * 16 * row_bytes), "r"(bytes), "r"(bb) : "memory");
+        ::volta::mbar_arrive_expect_tx((bb), (bytes));
+        ::volta::bulk_g2s((sb), (const void*) (m.w + (size_t) lt * 16 * row_bytes), (bytes), (bb));
     };
     if (tid == 0) {
         for (int q = 0; q < 2; ++q)
-            asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"((uint32_t) __cvta_generic_to_shared(bar + q)));
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+            ::volta::mbar_init(((uint32_t) __cvta_generic_to_shared(bar + q)), 1);
+        ::volta::fence_async();
             for (int i = 0; i < 2 && i < mine; ++i) issue(i);
     }
     __syncthreads();
@@ -174,8 +174,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
             uint32_t done = 0;
             const uint32_t bb = (uint32_t) __cvta_generic_to_shared(bar + (i & 1)), par = (uint32_t) (i >> 1) & 1u;
             do {
-                asm volatile("{\n .reg .pred p;\n mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
-                             " selp.u32 %0, 1, 0, p;\n}" : "=r"(done) : "r"(bb), "r"(par) : "memory");
+                (done) = ::volta::mbar_try_wait_parity((bb), (par));
             } while (!done);
         }
         const uint8_t* slot = slots + (size_t) (i & 1) * slot_bytes;
@@ -232,7 +231,7 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         if (i == mine - 1) pdl_launch_dependents();
         __syncthreads();   // the slot is read and the warp sums are in
         if (tid == 0 && i + 2 < mine) {
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            ::volta::fence_async();
             issue(i + 2);
         }
         if (tid < 16 * kMaxCols) {
@@ -271,7 +270,7 @@ __global__ void __launch_bounds__(32) dense_tc_l2_kernel(const uint8_t* __restri
                      hi = (size_t) (blockIdx.x + 1) * n16 / gridDim.x * 16;
         for (size_t o = lo; o < hi; o += 65536) {
             const unsigned sz = (unsigned) (hi - o < 65536 ? hi - o : 65536);
-            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(w + o), "r"(sz) : "memory");
+            /* volta: no L2 prefetch */;
         }
     }
     pdl_launch_dependents();

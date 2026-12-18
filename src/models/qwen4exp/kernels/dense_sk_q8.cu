@@ -7,6 +7,7 @@
 // The super-block visit order and per-block float accumulation reproduce dense_tc's layout tree (one, tile, split1,
 // split2) term for term, so every output column at any window width (> 8) is bitwise identical to dense_tc at T = 1.
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 
@@ -32,9 +33,7 @@ enum Q8Tree { kTreeTile = 0, kTreeOne = 1, kTreeS1 = 2, kTreeS2 = 3 };
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ __forceinline__ void mma_s8(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
                                        uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    ::volta::mma_16832_s32<false>((c[0]), (c[1]), (c[2]), (c[3]), (uint32_t) (a0), (uint32_t) (a1), (uint32_t) (a2), (uint32_t) (a3), (uint32_t) (b0), (uint32_t) (b1), (c[0]), (c[1]), (c[2]), (c[3]));
 }
 __device__ __forceinline__ uint32_t ld32(const uint8_t* p) { return *reinterpret_cast<const uint32_t*>(p); }
 __device__ __forceinline__ uint32_t ld32_b2(const uint8_t* p) {
@@ -42,11 +41,10 @@ __device__ __forceinline__ uint32_t ld32_b2(const uint8_t* p) {
     return (uint32_t) q[0] | ((uint32_t) q[1] << 16);
 }
 __device__ __forceinline__ void cp16z(void* dst, const void* src, bool valid) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-                 :: "r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(valid ? 16 : 0));
+    ::volta::cp_async(((unsigned) __cvta_generic_to_shared(dst)), (const void*) (src), 16, (valid ? 16 : 0));
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
+__device__ __forceinline__ void cp_commit() { ::volta::cp_async_commit(); }
+template <int N> __device__ __forceinline__ void cp_wait() { ::volta::cp_async_wait(); }
 
 // Step mapping from linear step i in [0, 2 * nchunk) to (c, sbi) for each dense_tc layout tree.
 // For tile (Q=2) and one (Q=6): outer sbi = 0..1, middle q = 0..min(Q,nchunk)-1, inner c = q, q+Q, ...

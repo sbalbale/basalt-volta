@@ -1,6 +1,7 @@
 // src/models/inkling2/kernels/prompt_ops.cu - the prompt path's small kernels: the staged sliding-window keys moved into
 // the window rings, the rows' positions, the experts' remap and combine.
 #include "basalt/models/inkling2/prompt_kernels.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/prefill/q8_gemm.hpp"
 
 #include <cuda_fp16.h>
@@ -80,18 +81,14 @@ __device__ __forceinline__ unsigned tf32_of(float f) {
 }
 
 __device__ __forceinline__ void cp16_cg(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+    ::volta::cp_async(((unsigned) __cvta_generic_to_shared(dst)), (const void*) (src), 16);
 }
 
 __device__ __forceinline__ void mma_tf32_2(float (&acc)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
                                            unsigned l0, unsigned l1, unsigned l2, unsigned l3, unsigned wv) {
     const unsigned b0 = wv << 16, b1 = wv & 0xFFFF0000u;
-    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-                 : "r"(l0), "r"(l1), "r"(l2), "r"(l3), "r"(b0), "r"(b1));
-    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    ::volta::mma_1688_tf32((acc[0]), (acc[1]), (acc[2]), (acc[3]), (uint32_t) (l0), (uint32_t) (l1), (uint32_t) (l2), (uint32_t) (l3), (uint32_t) (b0), (uint32_t) (b1), (acc[0]), (acc[1]), (acc[2]), (acc[3]));
+    ::volta::mma_1688_tf32((acc[0]), (acc[1]), (acc[2]), (acc[3]), (uint32_t) (a0), (uint32_t) (a1), (uint32_t) (a2), (uint32_t) (a3), (uint32_t) (b0), (uint32_t) (b1), (acc[0]), (acc[1]), (acc[2]), (acc[3]));
 }
 
 __device__ __forceinline__ float quad_sum_f(float v) {
@@ -125,7 +122,7 @@ __global__ void __launch_bounds__(32 * kCdW) ctrl_down_prompt_kernel(const float
             const int r = q / (kCdK / 8), k8 = (q % (kCdK / 8)) * 8;
             cp16_cg(&ws[buf][r][k8], w_down + (size_t) min(nb + r, rank - 1) * w_ld + w_col0 + k0 + k8);
         }
-        asm volatile("cp.async.commit_group;\n" ::);
+        ::volta::cp_async_commit();
     };
 
     float acc_d[2][4] = {}, acc_m[2][4] = {};
@@ -136,9 +133,9 @@ __global__ void __launch_bounds__(32 * kCdW) ctrl_down_prompt_kernel(const float
         for (int kc = 0; kc < nkc; ++kc) {
             if (kc + 1 < nkc) {
                 load_stage((kc + 1) & 1, xsrc, w_col0, kc + 1);
-                asm volatile("cp.async.wait_group 1;\n" ::);
+                ::volta::cp_async_wait();
             } else {
-                asm volatile("cp.async.wait_group 0;\n" ::);
+                ::volta::cp_async_wait();
             }
             __syncthreads();
             const int buf = kc & 1;
@@ -235,7 +232,7 @@ ctrl_up_blend_prompt_kernel(const float* __restrict__ dest, const float* __restr
                 cp16_cg(&wg[r][k8], w_gf + (size_t) (c0 + r) * rank + k0 + k8);
                 cp16_cg(&wf[r][k8], w_gf + (size_t) (kWidth + c0 + r) * rank + k0 + k8);
             }
-            asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::);
+            ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: cp.async.commit_group; cp.async.wait_group 0; */
         } else {
             for (int q = tid; q < kCuT * (kCuK / 4); q += 32 * kCuW) {
                 const int r = q / (kCuK / 4), k4 = (q % (kCuK / 4)) * 4;

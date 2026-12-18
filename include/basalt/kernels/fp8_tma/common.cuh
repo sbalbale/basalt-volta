@@ -6,6 +6,7 @@
 #pragma once
 
 #include "basalt/log.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -77,7 +78,7 @@ __device__ __forceinline__ unsigned smem_addr(const void* ptr) {
 
 __device__ __forceinline__ std::uint64_t l2_retained_policy() {
     std::uint64_t policy;
-    asm volatile("createpolicy.fractional.L2::evict_last.L2::evict_unchanged.b64 %0, 1.0;" : "=l"(policy));
+    policy = 0;  /* basalt-volta: no L2 cache policies */
     return policy;
 }
 
@@ -97,21 +98,16 @@ __device__ __forceinline__ unsigned char* shared_storage() {
 // ---- mma ----------------------------------------------------------------------------------------------------------
 
 __device__ __forceinline__ void ldmatrix_x2(unsigned& r0, unsigned& r1, unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(addr));
+    ::volta::ldmatrix_x2<false>((r0), (r1), (addr));
 }
 
 __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-                 : "r"(addr));
+    ::volta::ldmatrix_x4<false>((r0), (r1), (r2), (r3), (addr));
 }
 
 __device__ __forceinline__ void mma_bf16(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
                                          unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    ::volta::mma_16816_f32<true>((c0), (c1), (c2), (c3), (uint32_t) (a0), (uint32_t) (a1), (uint32_t) (a2), (uint32_t) (a3), (uint32_t) (b0), (uint32_t) (b1), (c0), (c1), (c2), (c3));
 }
 
 // On RTX 5090, block-scaled FP8 avoids the plain form's half-rate FP32 accumulation.
@@ -122,13 +118,7 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
     constexpr unsigned kUnitScale8 = 0x7Fu;
     constexpr unsigned short kScaleBlockId = 0;
     constexpr unsigned short kScaleThreadId = 0;
-    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X."
-                 "m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, "
-                 "{%10}, {%11,%12}, {%13}, {%14,%15};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(kUnitScale8), "h"(kScaleBlockId),
-                   "h"(kScaleThreadId), "r"(kUnitScale8), "h"(kScaleBlockId), "h"(kScaleThreadId));
+    ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m1 */
 }
 
 // ---- pipeline -----------------------------------------------------------------------------------------------------
@@ -138,11 +128,9 @@ __device__ __forceinline__ void cp_async(void* smem_dst, const void* gmem_src) {
     static_assert(Bytes == 4 || Bytes == 8 || Bytes == 16, "cp_async supports 4, 8, or 16 bytes");
     if constexpr (Policy == Cache::cg) {
         static_assert(Bytes == 16, "cp.async.cg requires a 16-byte copy");
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(smem_addr(smem_dst)), "l"(gmem_src));
+        ::volta::cp_async((smem_addr(smem_dst)), (const void*) (gmem_src), 16);
     } else {
-        asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n"
-                     :
-                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "n"(Bytes));
+        ::volta::cp_async((smem_addr(smem_dst)), (const void*) (gmem_src), (Bytes));
     }
 }
 
@@ -151,72 +139,51 @@ __device__ __forceinline__ void cp_async_zfill(void* smem_dst, const void* gmem_
     static_assert(Bytes == 4 || Bytes == 8 || Bytes == 16, "cp_async_zfill supports 4, 8, or 16 bytes");
     if constexpr (Policy == Cache::cg) {
         static_assert(Bytes == 16, "cp.async.cg requires a 16-byte copy");
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-                     :
-                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "r"(src_bytes));
+        ::volta::cp_async((smem_addr(smem_dst)), (const void*) (gmem_src), 16, (src_bytes));
     } else {
-        asm volatile("cp.async.ca.shared.global [%0], [%1], %2, %3;\n"
-                     :
-                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "n"(Bytes), "r"(src_bytes));
+        ::volta::cp_async((smem_addr(smem_dst)), (const void*) (gmem_src), (Bytes), (src_bytes));
     }
 }
 
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n"); }
+__device__ __forceinline__ void cp_commit() { ::volta::cp_async_commit(); }
 
 template <int Groups>
 __device__ __forceinline__ void cp_wait() {
     static_assert(Groups >= 0 && Groups <= 7, "cp_wait group count must fit the PTX immediate");
-    asm volatile("cp.async.wait_group %0;\n" : : "n"(Groups));
+    ::volta::cp_async_wait();
 }
 
 __device__ __forceinline__ void cta_mbarrier_init(std::uint64_t* barrier, std::uint32_t arrivals) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" : : "r"(smem_addr(barrier)), "r"(arrivals) : "memory");
+    ::volta::mbar_init((smem_addr(barrier)), (arrivals));
 }
 
 __device__ __forceinline__ void cta_mbarrier_wait(std::uint64_t* barrier, std::uint32_t phase) {
     constexpr std::uint32_t kSuspendTicks = 0x989680;
-    asm volatile("{\n"
-                 ".reg .pred done;\n"
-                 "wait_loop_%=: \n"
-                 "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
-                 "@done bra wait_done_%=;\n"
-                 "bra wait_loop_%=;\n"
-                 "wait_done_%=: \n"
-                 "}\n"
-                 :
-                 : "r"(smem_addr(barrier)), "r"(phase), "r"(kSuspendTicks)
-                 : "memory");
+    ::volta::mbar_wait_parity((smem_addr(barrier)), (phase));
 }
 
 __device__ __forceinline__ void cta_mbarrier_arrive(std::uint64_t* barrier) {
-    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" : : "r"(smem_addr(barrier)) : "memory");
+    ::volta::mbar_arrive((smem_addr(barrier)));
 }
 
 __device__ __forceinline__ void cta_mbarrier_arrive_expect_tx(std::uint64_t* barrier, std::uint32_t bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
-                 :
-                 : "r"(smem_addr(barrier)), "r"(bytes)
-                 : "memory");
+    ::volta::mbar_arrive_expect_tx((smem_addr(barrier)), (bytes));
 }
 
 // A consumer's generic-proxy reads of a stage, ordered before the producer's async-proxy refill of it: the empty arrive
 // alone orders them only against generic writes, so a late shared read could see the next tile.
 __device__ __forceinline__ void cta_fence_reads_before_refill() {
-    asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
+    ::volta::fence_async();
 }
 
 __device__ __forceinline__ void cta_mbarrier_fence_init() {
-    asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
+    ::volta::fence_async();
 }
 
 // The caller owns tensor-map geometry, shared layout, and mbarrier transaction accounting.
 __device__ __forceinline__ void tma_load_2d(void* destination, const CUtensorMap* map, int c0, int c1,
                                             std::uint64_t* barrier) {
-    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
-                 "[%0], [%1, {%2, %3}], [%4];"
-                 :
-                 : "r"(smem_addr(destination)), "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(barrier))
-                 : "memory");
+    ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::co */
 }
 
 // ---- reductions ---------------------------------------------------------------------------------------------------
@@ -306,7 +273,7 @@ __device__ __forceinline__ float2 bf16x2_bits_to_float2(std::uint32_t bits) {
 __device__ __forceinline__ unsigned fp8_e4m3x2_to_bf16x2_bits(unsigned packed) {
 #if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)
     unsigned result;
-    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(result) : "h"(static_cast<std::uint16_t>(packed)));
+    (result) = ::volta::cvt_bf16x2_e4m3x2((uint32_t) (static_cast<std::uint16_t>(packed)));
     return result;
 #else
     __nv_fp8x2_e4m3 fp8;
@@ -356,10 +323,15 @@ template <class... KernelArgs, class... CallArgs>
 
 // Every producer CTA must call this at least once or exit. This enables dependent scheduling but does not make
 // producer writes visible to the consumer.
+#ifdef BASALT_VOLTA
+__device__ __forceinline__ void trigger_dependents() {}
+__device__ __forceinline__ void wait_for_dependencies() {}
+#else
 __device__ __forceinline__ void trigger_dependents() { cudaTriggerProgrammaticLaunchCompletion(); }
 
 // Call on every consumer control path before its first access to producer-dependent data.
 __device__ __forceinline__ void wait_for_dependencies() { cudaGridDependencySynchronize(); }
+#endif
 
 // ---- host launch helpers ------------------------------------------------------------------------------------------
 

@@ -5,6 +5,7 @@
 // k32 steps of a stage and accumulate the whole K in registers; the token and row scales are applied once at the end.
 // Here on the int8 mma (m16n8k32 s8, int32 accumulators: exact over any K the models have).
 #include "basalt/prefill/i8_gemm.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/prefill/i8_rows.cuh"
 
 #include <cuda.h>
@@ -113,36 +114,32 @@ using Tiny = Cfg<32, 128, 1, 4, 3>;     // a few dozen tokens (batch windows)
 
 __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+    ::volta::ldmatrix_x4<false>((r0), (r1), (r2), (r3), (a));
 }
 __device__ __forceinline__ void mma_s8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    ::volta::mma_16832_s32<false>((c[0]), (c[1]), (c[2]), (c[3]), (uint32_t) (a0), (uint32_t) (a1), (uint32_t) (a2), (uint32_t) (a3), (uint32_t) (b0), (uint32_t) (b1), (c[0]), (c[1]), (c[2]), (c[3]));
 }
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
+    ::volta::mbar_init((su(b)), (n));
 }
 __device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
-    asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
-                 ::"r"(su(b)), "r"(phase), "r"(0x989680u) : "memory");
+    ::volta::mbar_wait_parity((su(b)), (phase));
 }
 __device__ __forceinline__ void mb_arrive(unsigned long long* b) {
-    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su(b)) : "memory");
+    ::volta::mbar_arrive((su(b)));
 }
 __device__ __forceinline__ void mb_expect(unsigned long long* b, unsigned bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su(b)), "r"(bytes) : "memory");
+    ::volta::mbar_arrive_expect_tx((su(b)), (bytes));
 }
 __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* map, int k, int row, unsigned long long* bar) {
-    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
-                 ::"r"(su(dst)), "l"(map), "r"(k), "r"(row), "r"(su(bar)) : "memory");
+    ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::co */
 }
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(su(dst)), "l"(src) : "memory");
+    ::volta::cp_async((su(dst)), (const void*) (src), 4);
 }
 // the barrier's arrival once every cp.async this thread issued has landed
 __device__ __forceinline__ void cp_async_arrive(unsigned long long* b) {
-    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su(b)) : "memory");
+    ::volta::mbar_arrive((su(b)));
 }
 // the consumer warps alone (the producer warp has its own loop): named barrier 1
 template <class C> __device__ __forceinline__ void consumers_sync() {
@@ -232,7 +229,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             mb_init(empty + s, C::WT * C::WR);
         }
         mb_init(landed, C::NT - 32);   // every consumer thread's copies
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        ::volta::fence_async();
     }
     __syncthreads();
     if (threadIdx.x < 32) {
@@ -313,7 +310,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                                bf[slot][mr][1]);
             }
             // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            ::volta::fence_async();
             // release once every lane of the warp has finished its shared reads
             __syncwarp();
             if (lane == 0) mb_arrive(empty + st);

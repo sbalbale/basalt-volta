@@ -2,6 +2,7 @@
 // (basalt/models/mistral5/kernels.hpp). A block per row (or per row and head), its sums in a fixed order, so a row's bits
 // do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 
 #include "basalt/kernels/pdl.hpp"
 #include <cuda_pipeline.h>
@@ -554,26 +555,21 @@ constexpr int kScanBlkRows = kScanBlkWarps * kScanRowsWarp;   // value rows of a
 
 __device__ __forceinline__ uint32_t su32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_init(uint64_t* b, int n) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su32(b)), "r"(n) : "memory");
+    ::volta::mbar_init((su32(b)), (n));
 }
 __device__ __forceinline__ void mbar_expect(uint64_t* b, uint32_t bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su32(b)), "r"(bytes) : "memory");
+    ::volta::mbar_arrive_expect_tx((su32(b)), (bytes));
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
-    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su32(b)) : "memory");
+    ::volta::mbar_arrive((su32(b)));
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t parity) {
     uint32_t done = 0;
     while (!done)
-        asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
-                     : "=r"(done)
-                     : "r"(su32(b)), "r"(parity)
-                     : "memory");
+        (done) = ::volta::mbar_try_wait_parity((su32(b)), (parity));
 }
 __device__ __forceinline__ void bulk_copy(void* dst, const void* src, uint32_t bytes, uint64_t* b) {
-    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(su32(dst)), "l"(src),
-                 "r"(bytes), "r"(su32(b))
-                 : "memory");
+    ::volta::bulk_g2s((su32(dst)), (const void*) (src), (bytes), (su32(b)));
 }
 
 template <int N>
@@ -594,7 +590,7 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
     const int cols = qc + kc + heads * N * kGdpV;
     if (threadIdx.x == 0) {
         for (int i = 0; i < kScanStages; ++i) mbar_init(full + i, 1), mbar_init(empty + i, kScanBlkWarps);
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        ::volta::fence_async();
     }
     __syncthreads();
     if (wl == kScanBlkWarps) {   // the producer: one lane

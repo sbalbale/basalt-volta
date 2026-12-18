@@ -3,6 +3,7 @@
 #pragma once
 
 #include "qsa_select_common.cuh"
+#include "volta/volta_compat.cuh"  // basalt-volta
 
 #include "basalt/kernels/pdl.hpp"
 
@@ -82,15 +83,13 @@ __device__ __forceinline__ unsigned long long cl_excl_scan64(unsigned long long 
 #if SEL_CLUSTER
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_init(uint32_t a, int count) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(a), "r"(count) : "memory");
+    ::volta::mbar_init((a), (count));
 }
 __device__ __forceinline__ void mbar_expect(uint32_t a, uint32_t bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(a), "r"(bytes) : "memory");
+    ::volta::mbar_arrive_expect_tx((a), (bytes));
 }
 __device__ __forceinline__ void mbar_wait(uint32_t a) {   // phase 0 of a barrier used once
-    asm volatile(
-        "{\n .reg .pred P1;\n LAB_WAIT:\n mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], 0;\n @P1 bra DONE;\n bra LAB_WAIT;\n DONE:\n}\n" ::"r"(a)
-        : "memory");
+    ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: { .reg .pred P1; LAB_WAIT: mbarrier.try_wait.parity.shared:: */
 }
 __device__ __forceinline__ uint32_t cl_map32(uint32_t a, unsigned rank) {   // a in CTA `rank`'s shared memory
     uint32_t o;
@@ -99,18 +98,13 @@ __device__ __forceinline__ uint32_t cl_map32(uint32_t a, unsigned rank) {   // a
 }
 // stores into another CTA's shared memory that add their bytes to that CTA's mbarrier
 __device__ __forceinline__ void st_async4(uint32_t dst, int4 v, uint32_t dst_bar) {
-    asm volatile("st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [%0], {%1, %2, %3, %4}, [%5];\n" ::"r"(dst),
-                 "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "r"(dst_bar)
-                 : "memory");
+    ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v */
 }
 __device__ __forceinline__ void st_async1(uint32_t dst, int v, uint32_t dst_bar) {
-    asm volatile("st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.b32 [%0], %1, [%2];\n" ::"r"(dst), "r"(v), "r"(dst_bar)
-                 : "memory");
+    ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.b */
 }
 __device__ __forceinline__ void st_async2(uint32_t dst, unsigned long long v, uint32_t dst_bar) {
-    asm volatile("st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v2.b32 [%0], {%1, %2}, [%3];\n" ::"r"(dst),
-                 "r"((uint32_t) v), "r"((uint32_t) (v >> 32)), "r"(dst_bar)
-                 : "memory");
+    ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v */
 }
 #endif
 
@@ -139,7 +133,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     if (t == 0) {
         for (int i = 0; i < 13; ++i) mbar_init(smem_u32(&mbar[i]), 1);
-        asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+        ::volta::fence_async();
         for (int i = 0; i < 4; ++i) {
             mbar_expect(smem_u32(&mbar[3 * i]), CL_N * 64);
             mbar_expect(smem_u32(&mbar[3 * i + 1]), CL_N * 4);

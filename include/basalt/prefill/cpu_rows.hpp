@@ -44,7 +44,12 @@ inline cudaError_t copy_cpu_inputs(float* host, const float* x, size_t width, co
     cudaMemcpyAttributes attr{};
     attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
     size_t first = 0;
+#if CUDART_VERSION >= 13000
     return cudaMemcpyBatchAsync(dst.data(), src.data(), bytes.data(), runs, &attr, &first, 1, stream);
+#else  // basalt-volta: CUDA 12.8 spells it with non-const sources and a fail index
+    size_t fail = 0;
+    return cudaMemcpyBatchAsync(dst.data(), const_cast<void**>(src.data()), bytes.data(), runs, &attr, &first, 1, &fail, stream);
+#endif
 }
 
 }  // namespace basalt::prefill

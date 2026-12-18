@@ -4,6 +4,7 @@
 // attn_chain_kernel.cuh's phase code) without their host sides.  Built WITHOUT fast math, like them.
 #define FZ_DEV_ONLY
 #include "hc_fused.cu"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #define smem smem_dtc
 #include "dense_tc.cu"
 #undef smem
@@ -42,9 +43,9 @@ bool tmap_2d(CUtensorMap* m, const void* base, CUtensorMapDataType ty, uint64_t 
 namespace mkc {
 
 __device__ __forceinline__ void ldgsts4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+    ::volta::cp_async((smem_u32(dst)), (const void*) (src), 4);
 }
-__device__ __forceinline__ void ldgsts_wait() { asm volatile("cp.async.wait_all;" ::: "memory"); }
+__device__ __forceinline__ void ldgsts_wait() { ::volta::cp_async_wait(); }
 // the int8-row scale of `row`, past the n_out rows of row_bytes codes
 __device__ __forceinline__ const float* i8row_scale(const uint8_t* w, int n_out, size_t row_bytes, int row) {
     return reinterpret_cast<const float*>(w + (size_t) n_out * row_bytes) + row;

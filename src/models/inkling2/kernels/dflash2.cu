@@ -47,7 +47,7 @@ __device__ __forceinline__ uint16_t f2bf16(float v) { return __bfloat16_as_ushor
 
 __device__ __forceinline__ float fast_tanh(float x) {
     float y;
-    asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    y = tanhf(x);  /* basalt-volta: tanh.approx is sm_75+ */
     return y;
 }
 

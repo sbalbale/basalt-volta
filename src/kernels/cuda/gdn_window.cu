@@ -11,6 +11,7 @@
 // beta, and the others read them the same way.  The state and every constant are loaded before the grid
 // dependency wait (the window never writes the state).
 #include "basalt/kernels/gdn_window.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
@@ -236,10 +237,9 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     for (int i = tid; i < 2 * 32 * NJ; i += S) {   // the alpha/beta rows into shared memory
         const int r = i / (32 * NJ), k = i % (32 * NJ);
         const uint4* src = reinterpret_cast<const uint4*>((r ? a.w_beta : a.w_alpha) + (size_t) gh * a.n_embd) + k;
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((uint32_t) __cvta_generic_to_shared(&sm.wab[r][k])),
-                     "l"(src) : "memory");
+        ::volta::cp_async(((uint32_t) __cvta_generic_to_shared(&sm.wab[r][k])), (const void*) (src), 16);
     }
-    asm volatile("cp.async.commit_group;" ::: "memory");
+    ::volta::cp_async_commit();
     [[maybe_unused]] const float gam = a.gamma[col];   // read by the norm, which a build below sm_90 does not compile
     stamp(a, 1);
     if (a.early_trigger) pdl_launch_dependents();   // the out projection may stage its weights (a no-op below sm_90)
@@ -247,7 +247,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     // predecessor passed its own wait on the hc read), so they are computed while the projections still run
     {
         const float dt = a.dt[gh], sa = a.ssm_a[gh];
-        asm volatile("cp.async.wait_all;" ::: "memory");
+        ::volta::cp_async_wait();
         rec_sync<SUB>();
         if constexpr (SPLIT) {   // a token per warp
             for (int t = rg; t < T; t += RG) {
@@ -549,14 +549,15 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(co
     cg::cluster_group cl = cg::this_cluster();
     rec_block<MAXT, NJ, false>(seg_args(a0, r, state_off, dst, off_c, off_hv), r.n, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
 }
+#endif  // !DM_REC_NO_CLUSTERS (basalt-volta: the helpers and split kernels below need no clusters)
 
 // a 4-byte cp.async into shared memory (the segment kernels gather their rows with these, all in flight together)
 __device__ __forceinline__ void cp_async4(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"((uint32_t) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
+    ::volta::cp_async(((uint32_t) __cvta_generic_to_shared(dst)), (const void*) (src), 4);
 }
 __device__ __forceinline__ void cp_async_wait() {
-    asm volatile("cp.async.commit_group;" ::: "memory");
-    asm volatile("cp.async.wait_all;" ::: "memory");
+    ::volta::cp_async_commit();
+    ::volta::cp_async_wait();
 }
 
 // dec_gdn_rec_seg_split's first kernel: every segment's conv1d + SiLU, once per channel, with the q/k L2 norm and
@@ -801,7 +802,6 @@ __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_to
     ab_pair<NJ>(a, wab, t, lane, dt, sa, al, be);
     if (lane == 0) { gates[(size_t) t * a.h_v + gh] = al; gates[((size_t) n_tok + t) * a.h_v + gh] = be; }
 }
-#endif  // !DM_REC_NO_CLUSTERS
 
 // one warp per (token, value head): the head's four 32-value sums of squares in rank order, then norm_q8 per rank
 __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T) {
@@ -847,10 +847,53 @@ static void by_width(int n_embd, int max_t, L launch) {
     else if (n_embd == 2048) by_rows<K, 8>(max_t, launch);
     else by_rows<K, 10>(max_t, launch);
 }
+#ifndef BASALT_VOLTA
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
+#endif
 template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
+#ifndef BASALT_VOLTA
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
+#endif
 
+void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream);
+void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream);
+#ifdef BASALT_VOLTA
+// basalt-volta: no thread-block clusters below sm_90, so the recurrence is the split kernel (raw output to a.o) and the
+// gated norm after it. a.o is a grow-only scratch when the caller gave none; it is sized before any graph capture by
+// the first eager window, and a capture that would need more stops with a message.
+static float* volta_rec_scratch(size_t floats, cudaStream_t s) {
+    static float* buf = nullptr;
+    static size_t cap = 0;
+    if (floats <= cap) return buf;
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(s, &st);
+    if (st != cudaStreamCaptureStatusNone) {
+        basalt::log::error("basalt", "dec_gdn_rec (volta): scratch too small during graph capture");
+        std::exit(1);
+    }
+    cudaDeviceSynchronize();
+    if (buf) cudaFree(buf);
+    cap = floats * 2;
+    if (cudaMalloc(&buf, cap * sizeof(float)) != cudaSuccess) {
+        basalt::log::error("basalt", "dec_gdn_rec (volta): scratch allocation failed");
+        std::exit(1);
+    }
+    return buf;
+}
+void dec_gdn_rec(const DecRecArgs& a0, int n_tok, void* stream) {
+    DecRecArgs a = a0;
+    if (!a.o) {
+        const int nvl = a.nk > 0 ? a.nk * (a.h_v / a.h_k) : a.h_v;
+        a.o = volta_rec_scratch((size_t) n_tok * nvl * S, (cudaStream_t) stream);
+    }
+    dec_gdn_rec_split(a, n_tok, stream);
+    dec_gdn_rec_norm(a, n_tok, stream);
+}
+void dec_gdn_rec_seg(const DecRecArgs&, const SegRow*, size_t, int, int, void*, const SegDst*, size_t, size_t) {
+    basalt::log::error("basalt", "dec_gdn_rec_seg: not ported to Volta yet (batch windows)");
+    std::exit(1);
+}
+#else
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     const bool wide_dense = a.n_embd == 5120 && n_tok <= 32;
     if (n_tok < 1 || (n_tok > kDecMaxT && !wide_dense) || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 ||
@@ -888,6 +931,8 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg: %s", cudaGetErrorString(e)); std::exit(1); }
 }
+
+#endif  // BASALT_VOLTA
 
 void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
     if (n_tok < 1 || n_tok > kDecBatchRows || !gates || !dec_gdn_rec_supported(a.n_embd) || a.h_v < 1) {

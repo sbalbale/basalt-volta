@@ -3,6 +3,7 @@
 #pragma once
 
 #include "dspark_common.cuh"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "dspark_head.cuh"
 #include "dspark_mix.cuh"
 
@@ -209,14 +210,11 @@ __global__ void __launch_bounds__(256) screen_cols_kernel(const Q81* __restrict_
 }
 
 __device__ __forceinline__ void screen_mma(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
-        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
+    ::volta::mma_16832_s32<false>((d[0]), (d[1]), (d[2]), (d[3]), (uint32_t) (a[0]), (uint32_t) (a[1]), (uint32_t) (a[2]), (uint32_t) (a[3]), (uint32_t) (b0), (uint32_t) (b1), (0), (0), (0), (0));
 }
 
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src)
-                 : "memory");
+    ::volta::cp_async(((unsigned) __cvta_generic_to_shared(dst)), (const void*) (src), 16);
 }
 
 // head_base_kernel's scores for any number of columns on int8 tensor cores, bit for bit: a group's integer dot (its 32 2-bit levels times the
@@ -287,7 +285,7 @@ __global__ void __launch_bounds__(kMmaThreads, 2) head_base_mma_kernel(const uin
                 if (tid + k * kMmaThreads < kMmaPieces)
                     cp16(dst + (tid + k * kMmaThreads) * 16, src[k] + w4 * w_step[k] + c * c_step[k]);
         }
-        asm volatile("cp.async.commit_group;\n" ::: "memory");
+        ::volta::cp_async_commit();
     };
     pdl_wait();
 #pragma unroll
@@ -298,7 +296,7 @@ __global__ void __launch_bounds__(kMmaThreads, 2) head_base_mma_kernel(const uin
     float acc[kMmaCols / 8][4], tot[kMmaCols / 8][4];
     for (int s = 0; s < steps; ++s) {
         const int w4 = s % kNw4;
-        asm volatile("cp.async.wait_group %0;\n" ::"n"(kMmaStages - 2) : "memory");
+        ::volta::cp_async_wait();
         __syncthreads();
         stage(s + kMmaStages - 1);
         if (w4 == 0) {

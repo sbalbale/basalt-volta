@@ -9,6 +9,7 @@
 #pragma once
 
 #include "mmq_common.cuh"
+#include "volta/volta_compat.cuh"  // basalt-volta
 
 namespace ggml_cuda_mma {
 
@@ -60,9 +61,7 @@ namespace ggml_cuda_mma {
             tile<8, 8, T> & t, const T * __restrict__ xs0, const int stride) {
         int * xi = (int *) t.x;
         const int * xs = (const int *) xs0 + (threadIdx.x % t.I) * stride + ((threadIdx.x / t.I) * (t.J / 2)) % t.J;
-        asm volatile("ldmatrix.sync.aligned.m8n8.x2.b16 {%0, %1}, [%2];"
-            : "=r"(xi[0]), "=r"(xi[1])
-            : "l"(xs));
+        ::volta::ldmatrix_x2<false>((xi[0]), (xi[1]), (xs));
     }
 
     template <typename T>
@@ -70,9 +69,7 @@ namespace ggml_cuda_mma {
             tile<16, 4, T> & t, const T * __restrict__ xs0, const int stride) {
         int * xi = (int *) t.x;
         const int * xs = (const int *) xs0 + (threadIdx.x % t.I) * stride;
-        asm volatile("ldmatrix.sync.aligned.m8n8.x2.b16 {%0, %1}, [%2];"
-            : "=r"(xi[0]), "=r"(xi[1])
-            : "l"(xs));
+        ::volta::ldmatrix_x2<false>((xi[0]), (xi[1]), (xs));
     }
 
     template <typename T>
@@ -80,22 +77,16 @@ namespace ggml_cuda_mma {
             tile<16, 8, T> & t, const T * __restrict__ xs0, const int stride) {
         int * xi = (int * ) t.x;
         const int * xs = (const int *) xs0 + (threadIdx.x % t.I) * stride + (threadIdx.x / t.I) * (t.J / 2);
-        asm volatile("ldmatrix.sync.aligned.m8n8.x4.b16 {%0, %1, %2, %3}, [%4];"
-            : "=r"(xi[0]), "=r"(xi[1]), "=r"(xi[2]), "=r"(xi[3])
-            : "l"(xs));
+        ::volta::ldmatrix_x4<false>((xi[0]), (xi[1]), (xi[2]), (xi[3]), (xs));
     }
 
     static __device__ __forceinline__ void mma(
             tile<16, 8, int> & D, const tile<16, 4, int> & A, const tile<8, 4, int> & B) {
-        asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
-            : "+r"(D.x[0]), "+r"(D.x[1]), "+r"(D.x[2]), "+r"(D.x[3])
-            : "r"(A.x[0]), "r"(A.x[1]), "r"(B.x[0]));
+        ::volta::mma_16816_s32((D.x[0]), (D.x[1]), (D.x[2]), (D.x[3]), (uint32_t) (A.x[0]), (uint32_t) (A.x[1]), (uint32_t) (B.x[0]), (D.x[0]), (D.x[1]), (D.x[2]), (D.x[3]));
     }
 
     static __device__ __forceinline__ void mma(
             tile<16, 8, int> & D, const tile<16, 8, int> & A, const tile<8, 8, int> & B) {
-        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-            : "+r"(D.x[0]), "+r"(D.x[1]), "+r"(D.x[2]), "+r"(D.x[3])
-            : "r"(A.x[0]), "r"(A.x[1]), "r"(A.x[2]), "r"(A.x[3]), "r"(B.x[0]), "r"(B.x[1]));
+        ::volta::mma_16832_s32<false>((D.x[0]), (D.x[1]), (D.x[2]), (D.x[3]), (uint32_t) (A.x[0]), (uint32_t) (A.x[1]), (uint32_t) (A.x[2]), (uint32_t) (A.x[3]), (uint32_t) (B.x[0]), (uint32_t) (B.x[1]), (D.x[0]), (D.x[1]), (D.x[2]), (D.x[3]));
     }
 }

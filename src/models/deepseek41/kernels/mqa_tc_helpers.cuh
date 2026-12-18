@@ -22,6 +22,7 @@
 #pragma once
 
 #include <cuda_fp16.h>
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -30,21 +31,15 @@
 namespace basalt::models::deepseek41::mqa_tc {
 
 __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"((uint32_t) __cvta_generic_to_shared(p)));
+    ::volta::ldmatrix_x4<false>((r[0]), (r[1]), (r[2]), (r[3]), ((uint32_t) __cvta_generic_to_shared(p)));
 }
 
 __device__ __forceinline__ void ldsm4t(uint32_t (&r)[4], const void* p) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"((uint32_t) __cvta_generic_to_shared(p)));
+    ::volta::ldmatrix_x4<true>((r[0]), (r[1]), (r[2]), (r[3]), ((uint32_t) __cvta_generic_to_shared(p)));
 }
 
 __device__ __forceinline__ void mma16816_hacc(uint32_t (&c)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
-                 : "+r"(c[0]), "+r"(c[1])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    ::volta::mma_16816_f16acc((c[0]), (c[1]), (uint32_t) (a[0]), (uint32_t) (a[1]), (uint32_t) (a[2]), (uint32_t) (a[3]), (uint32_t) (b0), (uint32_t) (b1), (uint32_t) (c[0]), (uint32_t) (c[1]));
 }
 
 __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint32_t codes, __half2 scale) {

@@ -1,5 +1,11 @@
 // src/core/vmm.cpp - the driver's virtual memory functions through the runtime's entry points (no link against the
 // driver library).  Read the header first.
+#include <cuda.h>
+#if CUDA_VERSION >= 13000
+#define BASALT_CU_HOST_NUMA_VMM CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED
+#else  // basalt-volta: CUDA 12.8 has no such attribute; ask with a value the driver refuses
+#define BASALT_CU_HOST_NUMA_VMM ((CUdevice_attribute) 0x7fffffff)  // an attribute the driver refuses: reads as unsupported
+#endif
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 
@@ -90,7 +96,7 @@ bool host_prop(CUmemAllocationProp& prop, size_t& g) {
     int dev = 0, supported = 0, node = -1;
     CUdevice cu;
     if (!v.ok || cudaGetDevice(&dev) != cudaSuccess || v.device_get(&cu, dev) != CUDA_SUCCESS ||
-        v.attribute(&supported, CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu) != CUDA_SUCCESS ||
+        v.attribute(&supported, BASALT_CU_HOST_NUMA_VMM, cu) != CUDA_SUCCESS ||
         !supported || v.attribute(&node, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, cu) != CUDA_SUCCESS) return false;
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location = {CU_MEM_LOCATION_TYPE_HOST_NUMA, node < 0 ? 0 : node};
@@ -109,7 +115,7 @@ bool host_mappable(int dev) {
     CUdevice cu = 0;
     int can = 0;
     return v.ok && v.device_get(&cu, dev) == CUDA_SUCCESS &&
-           v.attribute(&can, CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu) == CUDA_SUCCESS &&
+           v.attribute(&can, BASALT_CU_HOST_NUMA_VMM, cu) == CUDA_SUCCESS &&
            can != 0;
 }
 

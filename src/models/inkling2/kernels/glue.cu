@@ -9,6 +9,7 @@
 // kDecodeRows rows touches distinct slots, and none of the kConv - 1 its rows read before it (kDecodeRows + kConv - 1 <=
 // kConvRing).
 #include "basalt/kernels/expert_rows.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
@@ -232,8 +233,7 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
         if (pj >= 0) {
             const int w = which == 2 ? kWidth : kKvHeads * kHeadDim;
             const float* ring = which == 0 ? a.ring_k : which == 1 ? a.ring_v : a.ring_a;
-            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(ring + (size_t) (pj % kConvRing) * w), "r"((unsigned) (w * 4))
-                         : "memory");
+            /* volta: no L2 prefetch */;
         }
     }
     const int lo = a.kv_window > 0 ? max(0, p0 - a.kv_window + 1) : 0;
@@ -249,7 +249,7 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
         const uint64_t start = i < n1 ? (uint64_t) c0 * a.kv_cell + i * kPiece : (i - n1) * kPiece;
         const uint64_t end = i < n1 ? (uint64_t) c0 * a.kv_cell + b1 : b2;
         const uint64_t take = min(kPiece, end - start);
-        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(base + start), "r"((unsigned) take) : "memory");
+        /* volta: no L2 prefetch */;
     }
 }
 
@@ -634,8 +634,8 @@ __global__ void __launch_bounds__(256) ctrl_up_kernel(CtrlArgs a, int rows_all) 
         vf += __shfl_xor_sync(0xffffffffu, vf, 4);
         if (part == 0 && row < kWidth) {
             float g, f;
-            asm("tanh.approx.f32 %0, %1;" : "=f"(g) : "f"(vg));
-            asm("tanh.approx.f32 %0, %1;" : "=f"(f) : "f"(vf));
+            g = tanhf(vg);  /* basalt-volta: tanh.approx is sm_75+ */
+            f = tanhf(vf);  /* basalt-volta: tanh.approx is sm_75+ */
             const size_t idx = (size_t) (r0 + t) * kWidth + row;
             yb[((size_t) s * kBatchRows + r0 + t) * kWidth + row] = (1.f - f) * a.dest[s][idx] + g * a.msg[s][idx];
         }
@@ -698,8 +698,8 @@ __global__ void __launch_bounds__(256) ctrl_up_rows_kernel(CtrlArgs a, int rows_
         const float vg = ((pg[tt][0] + pg[tt][1]) + (pg[tt][2] + pg[tt][3])) + ((pg[tt][4] + pg[tt][5]) + (pg[tt][6] + pg[tt][7]));
         const float vf = ((pf[tt][0] + pf[tt][1]) + (pf[tt][2] + pf[tt][3])) + ((pf[tt][4] + pf[tt][5]) + (pf[tt][6] + pf[tt][7]));
         float g, f;
-        asm("tanh.approx.f32 %0, %1;" : "=f"(g) : "f"(vg));
-        asm("tanh.approx.f32 %0, %1;" : "=f"(f) : "f"(vf));
+        g = tanhf(vg);  /* basalt-volta: tanh.approx is sm_75+ */
+        f = tanhf(vf);  /* basalt-volta: tanh.approx is sm_75+ */
         const size_t idx = (size_t) (r0 + t) * kWidth + row;
         yb[((size_t) s * kBatchRows + r0 + t) * kWidth + row] = (1.f - f) * a.dest[s][idx] + g * a.msg[s][idx];
     }

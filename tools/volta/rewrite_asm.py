@@ -31,6 +31,25 @@ def find_stmt_end(src, i):
     return j
 
 
+def is_scope(s, k):
+    """s[k] is ':' — true when it is half of a C++ scope operator (std::x, ::volta::f), not an asm section break"""
+    if k + 1 < len(s) and s[k + 1] == ':':
+        a, b = k, k + 2
+    elif k > 0 and s[k - 1] == ':':
+        a, b = k - 1, k + 1
+    else:
+        return False
+    nxt = s[b] if b < len(s) else ''
+    if not (nxt.isalnum() or nxt == '_'):
+        return False
+    j = a - 1
+    while j >= 0 and s[j] in ' \t\n':
+        j -= 1
+    prev = s[j] if j >= 0 else ''
+    # a scope follows an identifier, a '>' or an opening/operator character; a section break follows a string or ')'
+    return not (prev == '"' or prev == ')' or prev == '')
+
+
 def split_top(s, sep):
     out, depth, cur, k = [], 0, [], 0
     while k < len(s):
@@ -46,8 +65,7 @@ def split_top(s, sep):
             depth += 1
         elif c in ')]}':
             depth -= 1
-        if c == sep and depth == 0 and not (sep == ':' and k + 1 < len(s) and s[k + 1] == ':') and not (
-                sep == ':' and k > 0 and s[k - 1] == ':'):
+        if c == sep and depth == 0 and not (sep == ':' and is_scope(s, k)):
             out.append(''.join(cur))
             cur = []
         else:
