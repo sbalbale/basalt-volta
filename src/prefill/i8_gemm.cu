@@ -675,6 +675,114 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
     }
 }
 
+#ifdef BASALT_VOLTA
+// basalt-volta: no TMA / mbarrier / int8 mma on sm_70.  A dp4a tile kernel: 64 tokens x 64 rows a CTA, K in 128-byte
+// stages through padded shared memory, exact int32 sums, then the tile epilogue's own arithmetic (i8_value, i8_store2's
+// rounding), so the stored bits are the TMA kernel's.  Bit-plane weights (the int8 head) are decoded per stage.
+constexpr int VBT = 64, VBR = 64, VNT = 256, VLD = BK + 4;   // 132-byte rows: 33 words, conflict-free column reads
+__global__ void __launch_bounds__(VNT) volta_gemm_kernel(const __grid_constant__ Args p, const void* __restrict__ act,
+                                                         int64_t K, int tiles_per_seg_cum0) {
+    __shared__ __align__(16) unsigned char sa[VBT * VLD];
+    __shared__ __align__(16) unsigned char sw_[VBR * VLD];
+    (void) tiles_per_seg_cum0;
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    int tile = blockIdx.x, si = 0;
+    while (si + 1 < p.nseg && tile >= p.seg[si].rows / VBR) { tile -= p.seg[si].rows / VBR; ++si; }
+    const Seg sg = p.seg[si];
+    const int row0 = tile * VBR, tok0 = blockIdx.y * VBT;
+    const int8_t* W = reinterpret_cast<const int8_t*>(p.tm[1 + si].w[0]);
+    const int8_t* A = static_cast<const int8_t*>(act);
+    int acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0;
+    for (int64_t k0 = 0; k0 < K; k0 += BK) {
+        // 64 rows x 128 bytes = 512 uint4 each, two per thread
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int it = tid + h * VNT, r = it >> 3, c = (it & 7) * 16;
+            const int tk = tok0 + r;
+            uint4 av = make_uint4(0, 0, 0, 0);
+            if (tk < p.ntok) av = __ldg(reinterpret_cast<const uint4*>(A + (int64_t) tk * K + k0 + c));
+            const uint4 wv = __ldg(reinterpret_cast<const uint4*>(W + (int64_t) (row0 + r) * K + k0 + c));
+            unsigned* da = reinterpret_cast<unsigned*>(sa + r * VLD + c);
+            unsigned* dw = reinterpret_cast<unsigned*>(sw_ + r * VLD + c);
+            da[0] = av.x; da[1] = av.y; da[2] = av.z; da[3] = av.w;
+            dw[0] = wv.x; dw[1] = wv.y; dw[2] = wv.z; dw[3] = wv.w;
+        }
+        __syncthreads();
+        if (sg.planes) {   // one 32-value block a thread: 64 rows x 4 blocks; read all, then write
+            const int r = tid >> 2, j = tid & 3;
+            const unsigned char* rb = sw_ + r * VLD;
+            const unsigned* n = reinterpret_cast<const unsigned*>(rb + 16 * j);
+            const unsigned* t = reinterpret_cast<const unsigned*>(rb + 64 + 8 * j);
+            const unsigned* l = reinterpret_cast<const unsigned*>(rb + 96 + 8 * j);
+            basalt::kernels::i8p::Block b;
+            b.nib = make_uint4(n[0], n[1], n[2], n[3]);
+            b.top = make_uint2(t[0], t[1]);
+            b.low = make_uint2(l[0], l[1]);
+            uint32_t q[8];
+            basalt::kernels::i8p::codes(b, q);
+            __syncthreads();
+            unsigned* d = reinterpret_cast<unsigned*>(sw_ + r * VLD + 32 * j);
+#pragma unroll
+            for (int x = 0; x < 8; ++x) d[x] = q[x];
+            __syncthreads();
+        }
+#pragma unroll 8
+        for (int w = 0; w < BK / 4; ++w) {
+            int a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = *reinterpret_cast<const int*>(sa + (ty + 16 * i) * VLD + 4 * w);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) b[j] = *reinterpret_cast<const int*>(sw_ + (tx + 16 * j) * VLD + 4 * w);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = __dp4a(a[i], b[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int tk = tok0 + ty + 16 * i;
+        if (tk >= p.ntok) continue;
+        const float s_a = p.a_scale[tk];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = row0 + tx + 16 * j;
+            const float v = i8_value(acc[i][j], s_a, sg.scale[r]);
+            if (p.epi == (int) Epilogue::StoreBF16) {
+                static_cast<__nv_bfloat16*>(sg.dst)[(int64_t) tk * sg.ld + r] = __float2bfloat16_rn(v);
+            } else {
+                float* o = static_cast<float*>(sg.dst) + (int64_t) tk * sg.ld + r;
+                *o = p.epi == (int) Epilogue::Add ? __fadd_rn(*o, v) : v;
+            }
+        }
+    }
+}
+
+void volta_gemm(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t st) {
+    Args p{};
+    int tiles = 0;
+    for (int i = 0; i < nseg; ++i) {
+        const Segment& s = seg[i];
+        p.tm[1 + i].w[0] = (unsigned long long) (uintptr_t) s.w;
+        p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows,
+                    tiles, 0, 0, s.planes ? 1 : 0};
+        tiles += (int) (s.rows / VBR);
+    }
+    p.a_scale = plane_scales(const_cast<void*>(act), tokens, w_cols);
+    p.nseg = nseg;
+    p.ntok = (int) tokens;
+    p.epi = (int) epi;
+    const dim3 grid((unsigned) tiles, (unsigned) ((tokens + VBT - 1) / VBT));
+    volta_gemm_kernel<<<grid, VNT, 0, st>>>(p, act, w_cols, 0);
+    ck("volta gemm");
+}
+#endif
+
 }  // namespace
 
 size_t plane_bytes(int64_t rows, int64_t cols) { return scale_off(rows, cols) + (size_t) rows * sizeof(float); }
@@ -795,6 +903,10 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     int64_t rows = 0;
     check(seg, nseg, w_cols, tokens, rows);
     const cudaStream_t st = (cudaStream_t) stream;
+#ifdef BASALT_VOLTA
+    (void) ws; (void) ws_bytes;
+    return volta_gemm(seg, nseg, w_cols, act, tokens, epi, st);
+#endif
     int* part = static_cast<int*>(ws);
     Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
     if (pl.sk.ctas > 0) {
