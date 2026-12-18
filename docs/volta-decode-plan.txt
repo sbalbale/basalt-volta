@@ -1,0 +1,230 @@
+basalt-volta: Qwen4-35B-A3B decode on V100. Static trace, cost model and hand-port plan (2026-12-18)
+=========================================================================================================
+Static reading only; nothing was run. "fact" means read in code (file:line); "est" means my arithmetic.
+Quality classes:
+  BE   bit-exact against upstream Basalt
+  LFP  lossless up to fp32 summation order
+  REJ  changes numerics
+  DRF  changes only the drafts; verified output is unchanged
+
+0. Driver path (fact)
+  - Serve-mode decode is always a verify window: serve/solo.cpp solo_window; --spec 0 is a 1-row window.
+  - WindowRecorder::run (decode/verify/record.cpp:34) runs inputs(), then pre(l)/post(l) for each of the 40 layers, then head().
+  - Gates that are false on V100:
+    - router_hc and glue_on need 512 experts and top-10 (record_layer.cpp:155).
+    - hc_fused needs >= 99 KB opt-in smem (hc_fused_wide_hc8.cuh:373).
+    - mid_chain needs SMEM_MAX 101376 (attn_chain_kernel.cuh:17).
+  - Experts: tile_type 40 (NVFP4 tiles); device-planned MoE tail; misses go to the CPU only (no per-token PCIe copy).
+
+1. Kernels and weight bytes. Bytes are per window and do not depend on T unless noted.
+  Per window:
+    inputs: embedding gather (KB)
+    gdn_commit_finish: about 2.1 MB of state per GDN layer (est)
+  Layer 1: PLE
+    n-gram rows from SSD: 16 random reads
+    ple_key_rows: BF16 up to 33.5 MB (est; the pack's format is unconfirmed)
+    PLE value projection: BF16 8.4 MB
+  Every layer, x2 (attention side and FFN side):
+    hc_fp8_mix read: E4M3 down 2.1 MB + up 2.1 MB + small, so about 4.3 MB.
+    It is issued once per token, not once per window (fused_gr.cu:72-80).
+    Volta: UNPORTED/TRAP (fp8_tma/common.cuh:121,186).
+  GDN layer (x30):
+    q8_1 quantize
+    dense_tc_pair qkv+z, int8 25.2 MB. Volta: TRAP (dense_tc body gated >=900).
+    dec_gdn_rec (rec_split_kernel + norm): ported.
+      State 32x128x128 f32 = 2.1 MB read and written.
+      dec_gdn_rec_seg is not ported, so batch windows fail.
+    ssm_out int8 8.4 MB. dense_tc: TRAP. native_mmvq / dense_sk (dp4a) works.
+  QSA layer (x10):
+    idx_k BF16 0.5 MB
+    k,v int8 2.1 MB
+    kv_post
+    q+gate int8 16.8 MB
+    idx_q BF16 2.1 MB
+    block_scores/topk:
+      32 B per cell
+      1 MB at 32K, 8.4 MB at 256K (est)
+      tf32 mma emulated; also needs cvt.rna.tf32
+    qsa_kv_resolve + qsa_dec_attn: sparse KV of about 8.4 MB per layer at long context (est).
+      Raw cp.async/mma/ldmatrix remain in .inc files, so the build breaks.
+    attn_output int8 8.4 MB.
+  FFN front:
+    router BF16 1.05 MB + top-8
+    dm_route: plan, mapped write, ring the host
+    shared expert int8 3.15 MB on a side stream
+  FFN post:
+    xt::gate_up_tma, xt::down_tma: Volta TRAP (expert_tma.cuh:305,332).
+    dm_wait (1x1 spin)
+    dm_combine4: zero-copy read of the CPU rows.
+      It sets the programmatic-serialization attribute without a CC check (native_moe.cu:264-295). Verify on sm_70.
+  Head:
+    hc read
+    w8a8 quantize
+    i8p_vhead:
+      Bit-plane screen of about 381 MB when greedy or top-k <= 64, otherwise 509 MB.
+      __reduce_* is used without the compat header (i8p_head.cu:95..292), so the build breaks.
+    sample
+  Bytes per token at T=1 (est):
+    dense int8                  1.38 GB
+    HC                          0.34 GB
+    router + shared             0.17 GB
+    resident experts (86-90% hit)  ~0.49 GB of 0.57 GB
+    head                        0.38 GB
+    total                       ~2.8 GB
+  T=8 window (est):
+    dense, head and HC are read once (if HC is batched; today it is read 8 times = 2.7 GB).
+    Experts are the union, about 30-50 per layer = 2.1-3.5 GB, of which ~10-14% are CPU misses.
+
+2. Time model per token on V100 (est)
+  HBM: 750 GB/s achievable. dp4a GEMV realistically reaches 70-80% of that.
+  T=1, GPU stream:
+    dense 1.38 GB at 560 GB/s     2.5 ms
+    HC 0.34 GB (E4M3 CUDA-core)   0.6 ms
+    experts 0.49 GB at ~500 GB/s  1.0 ms
+    router + shared               0.3 ms
+    head 0.38 GB                  0.6 ms
+    GDN/QSA misc                  0.5 ms
+    launches (~500/window with graphs; ~2.5 ms without)  0.5-1 ms
+    GPU subtotal                  ~6 ms
+  CPU tier:
+    ~11% of 320 picks = ~35 misses x 1.77 MB = 62 MB of NVFP4 per token.
+    AVX2 decode + maddubs on 7 cores, effective ~15-20 GB/s: 3-4 ms, spread over 40 per-layer barriers.
+    Strata's production log shows CPU 6.8-12.5 ms per ~3.5-row window.
+    It mostly overlaps the GPU, but each layer waits on its CPU rows.
+  Estimate:
+    no spec: ~7-9 ms per token, ~110-140 tok/s ceiling once the kernels are real
+    spec 8 at ~55% acceptance: the window holds ~4.4 accepted tokens, and dense/head are amortized
+    MoE union bytes and CPU misses become the limit
+  The current tree (emulated plus traps) does not run at all. Emulated mma is about 20-40x slower than a real kernel.
+
+3. Hand-port ranking. Ranked by bytes x (emulated or trapping) x critical path. Each entry: what to port; quality class; expected gain.
+  1. Dense int8 multi-token GEMV (replaces dense_tc / dense_tc_pair / native_q8p_chain); BE; 1.38 GB/token -> 2.5 ms, all tokens of a window from one weight read
+  2. NVFP4 routed experts gate_up+SwiGLU / down (replaces xt::*_tma); LFP; currently traps; ~1 ms at T=1, ~3-4 ms per T=8 window
+  3. HC E4M3 read, batched per window (replaces hc_fp8_mix); LFP or BE (see design); 0.34 GB, and T x 0.34 GB unbatched
+  4. i8p_vhead bit-plane head screen (dp4a, include the compat header for __reduce); BE; 0.38-0.5 GB per window
+  5. qsa_dec_attn chunk/verify/draft (.inc); CUDA-core f32, exact expf (Strata STRATA_ATTN_PRE75 pattern); BE-order/LFP; ~8 MB per QSA layer at long context
+  6. qsa_block_scores (tf32 hi/lo split): use FFMA on f32 x bf16-exact, or emulate tf32 with the proposed cvt_rna_tf32; LFP; grows as ctx x 128 B x 10 layers
+  7. dec_gdn_rec_seg + gdn_commit (batch windows) and GDN_REC_WARP=2 style; BE; 2.1 MB state per layer
+  8. Router BF16 GEMV + top-8 + shared expert gate fused (Strata LFUSE pattern); BE; ~0.1 ms and launches
+  9. dm_route / dm_combine4 / ring handoff on sm_70 (co-residency, PDL attribute); BE; correctness
+ 10. DFlash2 / MTP drafter window_gemm (mul.rn.bf16x2, f16x2_bf16x2); DRF; drafter cost per window
+
+4. Designs for the top 3
+  4.1 Dense int8 GEMV for 1-8 tokens: "dsk70", replacing dense_tc and dense_tc_pair (BE)
+    Math, kept as upstream does it:
+      - Per 32-value block: an exact int32 dot of int8 w and the q8_1 activation.
+      - acc = fmaf(d_x[blk], dot, acc) in block order.
+      - Then the row scale.
+      Upstream m16n8k32 sums each 32-K block exactly in int32 (fact: dense_i8 layout, q8_1 d = amax/127).
+      dp4a gives the same int32, so with the same per-block fmaf order the result is bit-exact.
+      Check the order in dense_tc_dot.cuh and replicate it exactly (k-split partials: same split, same combine order).
+    Tiling:
+      - A warp owns 2 rows. Each lane loads 16 B (LDG.128, ld.global.nc, evict-first) = 4 dp4a per token.
+      - One 32-value block = 2 lanes. A row pass is 2048 B = 128 lanes, i.e. 4 iterations.
+      - Activations (q8_1, up to 8 tokens x 2048 = 18 KB) are staged once per CTA in smem.
+      - Per-lane accumulators: rows x T floats. At T=8 that is 16 regs.
+      - CTA = 8 warps = 16 rows; grid = N/16 (8192 rows -> 512 CTAs, 6.4 waves on 80 SMs).
+      - Intra-warp reduction: shuffles in a fixed tree that matches upstream's block order. If upstream's order differs, keep per-block partials in smem and sum in K order.
+    Pair variant (qkv+z): one launch over the concatenated row ranges.
+    Tune with Strata's kIlRows_70-style per-shape rows table (bit-identical).
+    Expected: about 75% of HBM vs ~5% for the emulated mma (the current path traps), and dense time is amortized over the T tokens of a window.
+
+  4.2 NVFP4 expert tile "nvx70" on mma.m8n8k4 f16 x f16 -> f32 (LFP)
+    Upstream math:
+      - W decoded to f16 (E2M1 code x UE4M3 scale).
+      - f16 activations (__floats2half2_rn, expert_tma.cuh:94).
+      - m16n8k16 f32 accumulate; 4 chains summed in a fixed order; then the fp32 matrix scale.
+    Exactness of the operands:
+      - e2m1 x e4m3 is exact in f16: <= 6 significant bits; range 2^-10 .. 2688, inside f16 normals.
+      - So operand A is bit-identical to upstream's.
+      - The products are exact in fp32; only the summation order of the fp32 accumulation differs (HMMA.884 internal order). That is LFP.
+    Weights: read in place from the existing blob, no repack. Each 64-value block is 36 B = 4 scales + 32 code bytes.
+      - Lane mapping: a quad-pair (8 lanes) takes 8 rows x one 64-value K block.
+      - Each lane LDG.32 x 8 of codes (a 32 B block = 8 lanes x 4 B, coalesced per row).
+      - Scales: one 4 B load per block row.
+      - Decode with the Marlin bit trick: f16 = (q & 0x8000_8000) | ((q & 0x7000_7000) >> 3), giving 2 nibbles per op, with an exponent bias of 2^-14.
+      - Fold the 2^14 into the E4M3->f16 scale decode (bit trick (b & 0x7f00) >> 1 | sign, x 2^8). One HMUL2 = code x scale x 2^(14+8) correction, done exactly in f16 range.
+        Check that range: the intermediate must stay below 65504. If not, apply the 2^k correction on the fp32 accumulator instead, which is exact as a power of 2.
+    MMA: m8n8k4 with A = weight 8 rows x 4 K, B = activation 4 K x 8 tokens (pad T to 8 with zeros), f32 accumulator.
+      - 16 HMMA per 64-value block per quad-pair.
+      - Activations for the window's tokens as f16 in smem: 8 x 2048 x 2 = 32 KB for gate_up; 8 x 512 x 2 = 8 KB for down.
+    CTA: 4 warps x 4 quad-pairs = 128 rows (64 gate + 64 up, interleaved so SwiGLU is local), 8 tokens.
+      K loop 2048 with a 2-stage register double buffer (no cp.async; LDG into registers, prefetch next block).
+    Epilogue: gate/up partials -> f32, the fp32 matrix scales, then SwiGLU.
+      Use the same function as upstream (check: if upstream uses expf, keep expf, not __expf).
+      Then round h to f16 (what upstream's down reads) into global or smem for down.
+    down: 2048 rows x K=512, the same tile; combine weights applied in dm_combine as upstream.
+    Group by expert: one CTA row-block per (expert, 128 rows); tokens = the window's rows routed to that expert (<= 8).
+    T=1: tensor cores are idle at 1/8. If HMMA issue cost dominates, an FFMA variant decodes to f32 and FMAs (also LFP).
+      Pick per T by measurement.
+    Expected: memory-bound at ~65-75% of HBM; resident-expert time ~1 ms/token at T=1. Today it traps.
+
+  4.3 HC E4M3 read "hc70", batched per window
+    Upstream decode is FP8 MMA (fact: fp8_tma/common.cuh), so both operands are E4M3 (activations rounded per token, amax/448), with f32 accumulation and a bf16 row scale.
+    E4M3 x E4M3 products are exact in f32 (4x4 significant bits). So a CUDA-core kernel can:
+      - decode both operands exactly to f32 (lut or bit trick) and FFMA, or
+      - decode both to f16 (exact: e4m3 fits f16) and use HMMA.884 f32-acc.
+      Either is LFP.
+      Bit-exactness needs upstream's MMA block-sum order. The FP8 mma's internal order is unspecified on Blackwell, so LFP is the honest class.
+    Shapes: down 256x8192 (K=8192), up 8192x256.
+      - down: 256 rows x 8192 K is a GEMV for 4 streams x T tokens. Split K over 64 CTAs with a fixed-order 2-pass reduction (deterministic).
+      - up: 8192 rows x K=256, a warp per 4 rows.
+    Batch all T tokens of the window into one read of the 4.3 MB.
+      On Blackwell the per-token re-reads hit a 96+ MB L2. On V100's 6 MB L2 they re-read HBM.
+      Saves (T-1) x 0.34 GB per window: at T=8, 2.4 GB, which is ~3 ms.
+
+5. Volta-specific opportunities not in docs/volta-research.md
+  a. Per-token issue is used where Blackwell's L2 hides re-reads:
+     - HC read (fused_gr.cu:72-80, once per token).
+     - Any other per-token loop over weights in the window recorder.
+     V100's 6 MB L2 turns each repeat into HBM traffic. Batch over the window. BE (same per-token math).
+  b. Shared-memory gates were sized for 99-101 KB:
+     - hc_fused needs 99 KB (hc_fused_wide_hc8.cuh:373); mid_chain needs 101,376 (attn_chain_kernel.cuh:17).
+     - Both fall off on V100's 96 KB, which loses the fused mid chain (fewer launches, no HBM round trips).
+     - Re-tile them to <= 96 KB: split the rank-256 HC into 2x128, or keep the stream state in registers.
+     - BE if the reduction order is kept.
+  c. Expert profile:
+     - The shipped data/profiles/qwen4exp-40x256.prof was learned on an RTX 5060 Ti.
+     - Strata's production profile on this box is uniform: it ranks (layer, expert 0) first, so it is effectively unlearned.
+     - Relearn from a routing trace on this workload. Seed the ~4,000 resident slots by measured frequency, weighted toward shallow layers.
+     - BE as computation, but see (e).
+  d. Swap budget:
+     - Basalt: adapt-swaps 96 x link/50 GB/s, floor 8, so ~21 on PCIe3. Decay 0.85, every window (flags.toml:365-376).
+     - Strata at the same 39% coverage uses 192 swaps every 2 windows, decay 0.92, min-gain 1.5 (generate.cpp:12536-12555, 15862-15900), and gates landing per layer.
+     - Port the min-gain hysteresis (stops thrashing) and per-layer landing gates.
+     - Raise the budget to fit ~1/3 of PCIe time per window.
+     - Expected: hit rate 86-91% (Strata production).
+  e. Placement changes bits:
+     - The GPU tier uses f16 activations; the CPU tier uses Q8_0 activations. The code is ggml Q8_0 (nvfp4_avx2_rows.inc), although the doc says q8_1.
+     - So residency, swaps and the --max-running batching decide each row's numerics.
+     - This is upstream behaviour on 16 GB cards, not a Volta change. Note it whenever "bit-exact" is claimed.
+  f. CPU tier on the i7-9700K:
+     - The base-AVX2 path is selected at run time (vpsignb + vpmaddubsw + vpmaddwd, nvfp4_avx2.cpp:28-44).
+     - Saturation check: maddubs pair sums are at most 2 x 12 x 127 = 3048, so there is no int16 saturation. Exact. BE.
+     - Gains:
+       - Pin the workers to cores and leave one core for the launcher and spin thread (Strata pool.cpp:1637-1690).
+       - Let 8 tokens share one decode (already there).
+       - Remove the gate_up -> down barrier (Strata STRATA_POOL_DEP).
+     - Expected: CPU time per window -10-20%.
+  g. Strata's PCIe share for misses, split = link/(link + k x R) with k 0.8-1.85 (pcie_share_rule.hpp):
+     - Basalt's device-planned path computes misses on the CPU only.
+     - Copy a share of misses to GPU staging and compute them there. Such rows get the GPU tier's numerics, as upstream's host-planned path does (pcie_frac 0.55).
+     - Same class as (e).
+     - Expected: the CPU tier shrinks by ~1/3 when it is the per-layer bottleneck.
+  h. Cross-layer foresight:
+     - Apply layer l+1's router to layer l's input on the host and prefetch the predicted misses into spare slots (Strata foresight_swap.hpp).
+     - Exact: routing is still decided by the real router.
+  i. Tensor cores are idle at T=1. On V100 the 8-token verify window is where m8n8k4 pays.
+     Prefer a spec of 6-8 and CUDA graphs for each window size (Strata graphs 1/2/3/4/6).
+  j. The drafter path (window_gemm, MTP head subset) is DRF.
+     A cheaper Volta drafter (f16 accumulation, Q4_0 subset head as Strata does: 44.5 vs 64.9 MiB per step) does not change verified output.
+     Flag it for Sean's decision, since the rule list rejects f16 accumulation in general.
+  k. Do not port the L2 prefetch, createpolicy or TMA multicast. Drop them (BE).
+     TMA's purpose (async bulk copies) is better served on Volta by LDG.128 into registers with software double buffering than by the emulated mbarrier + bulk_g2s (single-thread synchronous copy).
+     Every kernel on the emulated mbarrier path serializes its loads through one thread.
+  l. REJ (do not adopt) from Strata:
+     - route_topk_logits (softmax over the top-8 only: not bit-exact)
+     - __expf SwiGLU
+     - --use_fast_math GPU builds
+     - STRATA_ROUTE_TAIL_SKIP / ROUTE_PRIOR / ROUTE_RESIDENT
+     - Q8_INPLACE

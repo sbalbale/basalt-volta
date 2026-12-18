@@ -1,0 +1,88 @@
+basalt-volta compat-layer test results (2026-12-18)
+=====================================================
+Files (all in /opt/basalt-volta-lab/):
+  compat_test.cu            the test (GPU build: nvcc -O2 -std=c++17 -arch=sm_70 -DBASALT_VOLTA -I/opt/basalt-volta/include)
+  compat_test               GPU binary (built; NOT run, see "GPU run" below)
+  host_sim.h                CPU SIMT harness: 1 OS thread per CUDA thread, warp shuffles meet at a std::barrier
+  tools/xform_header.pl     copies the real header for the harness, replacing only its asm primitives
+                            (ld/st.shared, dp4a, %laneid); fails if any other asm is left
+  compat_test_host          CPU run of the same test file against the current header (hostsim/volta/)
+  compat_test_host_patched  CPU run against the patched header (hostsim_patched/volta/)
+  patched/volta/volta_compat.cuh, volta_compat.fix.diff   proposed fixes (header NOT changed in /opt/basalt-volta)
+  run: ./compat_test_host [mma|ldm|cpasync|cvt|reduce|mbar|latent|proposed|all]
+  rebuild CPU run: perl tools/xform_header.pl /opt/basalt-volta/include/volta/volta_compat.cuh hostsim/volta/volta_compat.cuh
+     g++ -std=c++20 -O1 -no-pie -fno-pie -w -DBASALT_VOLTA -DVOLTA_HOST_SIM -I/usr/local/cuda-12.8/include -Ihostsim \
+         -include host_sim.h -x c++ compat_test.cu -o compat_test_host -lpthread
+
+GPU run: not possible while production runs. nvidia-smi showed 15,997 of 16,384 MiB used (387 MiB free); cudaFree(0)
+itself returned cudaErrorMemoryAllocation, so even CUDA context creation does not fit. That is a fact about free
+memory, not about the test (the test allocates < 2 MB). Rerun ./compat_test all when >= ~500 MiB is free.
+The CPU harness runs the header's own code: layouts, rounding, the mbarrier state machine, and shuffle data flow.
+It cannot show GPU memory ordering (x86 is TSO) or alignment faults. For alignment, the SASS was read instead:
+cp_async's local b[16] sits at [R1] in a 32-byte frame, so it is 16-aligned (STL.128 [R1]). No fault today.
+
+Coverage and references (PTX ISA 8.7 section titles are cited in compat_test.cu's header comment):
+  mma m16n8k16 f16/bf16 f32-acc, f16 f16-acc, m16n8k8 tf32: 300 random cases x 32 lanes x 4 = 38,400 outputs each.
+    Inputs: +-0, f16/bf16/fp32 subnormals, large f16 up to 65504, inf, -inf, NaN, and inf*0 -> NaN. The reference is
+    an FP64 sum. Tolerance: (K+1)*2^-24*sum|terms| + (K+1)*2^-149. For f16-acc, add 1 f16 ulp. The fragments are
+    packed from the PTX fragment tables (written independently of the header) and the D fragment is unpacked the same way.
+  mma m16n8k32 s8.s8 / u8.s8, m16n8k16 s8.s8: exact comparison. Extremes tested: -128/127/255 matrices; C near INT_MAX/INT_MIN.
+  ldmatrix x1/x2/x4, plain and .trans, with uint32 and pointer addresses: random rows (duplicates allowed). Lanes that
+    give no address (x1: lanes 8-31, x2: lanes 16-31) pass 0xfffffff0; the test checks those addresses are never read.
+  cp.async cp-size 4/8/16 for every src-size 0..cp-size, plus the 3-operand form. Bytes past cp-size must stay untouched.
+  cvt: exhaustive over all 256 e2m1x2 codes and all 65,536 e4m3x2 codes, to f16x2 and bf16x2. Cross-checked
+    against CUDA 12.8's own host references (cuda_fp4.hpp, cuda_fp8.hpp): they agree.
+    f32->e2m1x2 satfinite: every grid point, midpoint and midpoint +-1ulp, ±0, ±inf, ±NaN, subnormals and 4,000 random
+    values (agrees with cuda_fp4's __nv_cvt_float2_to_fp4x2, including NaN -> +6).
+    f32->bf16x2: ties, NaN, inf, overflow, subnormals, random bits.
+  __reduce_{add,max,min}_sync on u32 and s32, and __reduce_{or,and}_sync: 64 random warps that include INT_MIN/INT_MAX/UINT_MAX.
+  mbarrier: (a) a scripted single-thread sequence of 16 states: parity semantics, expect_tx with arrive, a bulk copy
+    that completes before its expect_tx (tx transiently negative), two arrive_expect_tx in one phase, re-arm word
+    contents, and a tx count above 2^16. (b) A pipeline of 3 buffers x 36 iterations x 1 KiB, run 20 times:
+    1 producer (lane 0 of warp 0), 127 consumers (including the producer's own warp-mates), 2 bulk copies per stage,
+    and three issue orders (arrive_expect_tx first / expect_tx..arrive / copy-before-expect). Every word is checked and
+    every consumer's checksum is compared. A 2 s watchdog runs on every wait.
+
+Results with the current header (CPU harness):
+  ok: all 7 mma forms, ldmatrix (all 12 variants), cp.async + zero-fill, every cvt, __reduce_*_sync, both mbarrier tests.
+  FAIL (call site): cvt_bf16x2_f32 used with bit-pattern operands, 2000/2000 wrong.
+      src/kernels/cuda/gdn_prompt.cu:65 (after rewrite_asm.py):
+          (out) = ::volta::cvt_bf16x2_f32((__float_as_uint(hi)), (__float_as_uint(lo)));
+      The original asm had "r"(__float_as_uint(.)). The compat function takes float, so C++ converts the integer
+      bit pattern to a float VALUE. Example: hi=1.0 lo=-1.0 gives 0x4e7e4f40; expected 0x3f80bf80. This silently
+      corrupts the GDN prompt path's bf16 packs.
+      Fix: add the uint32_t overload (in the diff). Or teach rewrite_asm.py to wrap "r" operands in __uint_as_float
+      when the compat parameter is float.
+  FAIL (latent): lane index from threadIdx.x & 31 (mma_16816_f32, mma_1688_tf32, mma_16832_s32, mma_16816_s32,
+      ldm_one). With blockDim (16,2), 1,280 of 2,560 mma outputs and 2,032 of 4,096 ldmatrix outputs are wrong. Example:
+      D[4][0] got 111285.3, expected -16758.06. Not triggered while every caller has blockDim.x % 32 == 0. Fix:
+      read %laneid (in the diff).
+  latent, GPU-only (the CPU harness cannot show it): saddr(uint64_t) re-converts a size_t that already holds a shared
+      offset. On LP64, size_t == uint64_t, so ldmatrix_x4(.., __cvta_generic_to_shared(p)) without a (uint32_t) cast
+      would get a garbage address. Every current call site casts. Fix: test __isShared (in the diff).
+  hardening: alignas on cp_async's byte arrays. The current code reads a uint8_t[16] as uint4, which is UB. NVCC
+      happens to align it today.
+
+  Results with the patched header: every group passes, including the latent tests.
+
+Not covered by the header but still in sources it was rewritten for (these break the sm_70 build or trap):
+  cvt.rna.tf32.f32 (sm_80): src/kernels/cuda/dense_ops_rows.cuh:111, qwen4exp/kernels/qsa_select_scores.cuh:156,
+      inkling2/kernels/prompt_ops.cu:79. Proposed cvt_rna_tf32_f32 is in the diff (tested on 20,000 values against an
+      FP64 ties-away reference).
+  movmatrix.m8n8.trans.b16 (sm_75): src/kernels/cuda/gdn_prompt.cu:303. Proposed movmatrix_trans is in the diff (tested).
+  tanh.approx.f32 (sm_75): inkling2, prefill/moe_fp4_gemm.cuh, moe_mxfp8.cu. A software tanh cannot reproduce
+      upstream's approximate bits. Any substitute is a numerics deviation, so it must be decided per site.
+  createpolicy / ld.global.nc.L2::256B (sm_80): expert_tile.cuh:65, attn_chain_kernel.cuh:130, native_mmvq_mx.cu:89,
+      fp8_tma/common.cuh:81. These are only cache hints and can be dropped losslessly.
+  st.async / barrier.cluster / setmaxnreg (sm_90): qsa_select_cluster.cuh, sampler_greedy.cuh, prefill/fp4_dense.cu.
+      These need hand ports.
+  About 290 cp.async/mbarrier/ldmatrix/mma asm statements in files the rewriter has not been run on yet, e.g.
+      qwen4exp/kernels/dense_sk_q8.cu, qsa_dec_attn_body_draft.inc (.inc files), dec_moe_share.cuh, hc_fused_prims.cuh.
+      A dry run on a copy confirms rewrite_asm.py handles their "::" operand lists. They just have not been processed.
+Minor semantic notes (no fix needed for Basalt's use):
+  mbar_init keeps only 16 bits of count (the PTX limit is 2^20-1). tx is 31-bit. The int mma .satfinite forms are left unported.
+  Files built with --use_fast_math (cmake/core_libs.cmake:189 list) run the emulated bf16/tf32 mma with FTZ fmaf.
+      Products below 2^-126 then flush, where sm_80+ tensor cores keep them. This only matters for values < 1e-38.
+      f16 is unaffected.
+  mma f16-acc is emulated as an FP32 sum rounded once to f16. Hardware f16 accumulation order/precision is unspecified.
+      The emulation is at least as accurate.
