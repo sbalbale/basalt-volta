@@ -1,0 +1,24 @@
+decode {"prompt_n": 48, "ttft": 0.16, "pp_tps": 299.2, "gen_n": 512, "tg_tps": 114.0, "wall": 4.6, "srv_pp": 326.3, "srv_tg": 114.0, "draft_acc": [218
+decode {"prompt_n": 48, "ttft": 0.04, "pp_tps": 1073.0, "gen_n": 512, "tg_tps": 118.7, "wall": 4.3, "srv_pp": 159.2, "srv_tg": 118.7, "draft_acc": [22
+prefill {"prompt_n": 17382, "ttft": 8.56, "pp_tps": 2031.7, "gen_n": 16, "tg_tps": 101.5, "wall": 8.7, "srv_pp": 2042.6, "srv_tg": 110.8, "draft_acc":
+multi 2 {"per_stream_tg": [85.5, 79.3], "agg_tps": 154.0, "wall": 6.6}
+## q1_extract
+tg 201.2 wall 2.6 | {"facts": [{"subject": "User", "predicate": "moved from", "object": "Denver", "type": "biographical", "confidence": 0.97}, {"subject": "User", "predicate": "now lives in", "object": "Boise (moved last month)", "type": "b
+## q2_code
+tg 188.7 wall 2.3 | ```python def merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:     if not intervals:         return []     merged = [list(intervals[0])]     for start, end in sorted(intervals):         if star
+## q4_reason
+tg 169.3 wall 1.9 | - **Ball's price:** $0.05 (bat = $1.05) - **Second youngest:** Dave (order: Alice > Bob > Carol > Dave > Eve) - **'r' count:** 6 (3 in "strawberry" + 3 in "raspberry")
+## q5_tool
+tg 181.0 wall 0.7 | [[{"index": 0, "id": "call_3673f55486bb4c11923a8a29", "type": "function", "function": {"name": "get_weather", "arguments": ""}}], [{"index": 0, "function": {"arguments": "{"}}], [{"index": 0, "function": {"arguments": "\
+## q9_invoice
+FAIL ~~~~~~~^^^^^^^
+  File "/usr/lib/python3.13/urllib/request.py", line 466, in _call_chain
+    result = func(*args)
+  File "/usr/lib/python3.13/urllib/request.py", line 613, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 400: Bad Request
+
+## q6_needle230k
+222206 pp 1496.8 tg 102.6 amber-falcon-4402
+Mem:              54          21           6           1          27          32
+DONE

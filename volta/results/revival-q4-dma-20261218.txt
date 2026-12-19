@@ -1,0 +1,22 @@
+decode {"prompt_n": 48, "ttft": 0.35, "pp_tps": 136.5, "gen_n": 512, "tg_tps": 106.7, "wall": 5.1, "srv_pp": 137.9, "srv_tg": 106.9, "draft_acc": [220, 380]}
+decode {"prompt_n": 48, "ttft": 0.34, "pp_tps": 142.8, "gen_n": 512, "tg_tps": 104.9, "wall": 5.2, "srv_pp": 144.3, "srv_tg": 104.9, "draft_acc": [220, 367]}
+prefill {"prompt_n": 17381, "ttft": 4.67, "pp_tps": 3719.0, "gen_n": 16, "tg_tps": 34.3, "wall": 5.1, "srv_pp": 3733.1, "srv_tg": 34.4, "draft_acc": [10, 10]}
+multi 2 {"per_stream_tg": [45.1, 45.5], "agg_tps": 82.5, "wall": 12.4}
+## q1_extract
+tg 58.9 wall 9.8 | {"facts": [{"subject": "user", "predicate": "moved_from", "object": "Denver", "type": "biographical", "confidence": 0.95
+## q2_code
+tg 43.5 wall 16.0 | ```python def merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:     """Merge overlapping or to
+## q4_reason
+tg 61.3 wall 5.2 | **Ball's price:** $0.05 (bat $1.05)  **Second-youngest:** Dave (oldest→youngest: Alice, Bob, Carol, Dave, Eve)  **'r' co
+## q5_tool
+tg 36.4 wall 3.2 | [[{"function": {"arguments": "{\"city\":\"Boise\",\"unit\":\"f\"}", "name": "get_weather"}, "id": "call_ae0e59ad08367d73
+## q2_code
+tg 110.7 wall 5.6 | ```python def merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:     """Merge overlapping or touching closed intervals; return sorted result."""     if not intervals:         return []     merged
+## q4_reason
+tg 109.7 wall 2.5 | **Ball:** $0.05 (bat = $1.05)  **Second youngest:** Dave (order: Alice > Bob > Carol > Dave > Eve)  **'r' count:** 6 (3 in "strawberry" + 3 in "raspberry")
+## q5_tool
+tg 90.6 wall 1.4 | [[{"index": 0, "id": "call_2197a3b25d8e430db8be919c", "type": "function", "function": {"name": "get_weather", "arguments": ""}}], [{"index": 0, "function": {"arguments": "{"}}], [{"index": 0, "function": {"arguments": "\
+decode {"prompt_n": 48, "ttft": 0.45, "pp_tps": 107.8, "gen_n": 512, "tg_tps": 102.7, "wall": 5.4, "srv_pp": 113.3, "srv_tg": 102.8, "draft_acc": [220
+decode {"prompt_n": 48, "ttft": 0.09, "pp_tps": 531.5, "gen_n": 512, "tg_tps": 108.9, "wall": 4.8, "srv_pp": 75.5, "srv_tg": 108.9, "draft_acc": [212,
+prefill {"prompt_n": 17381, "ttft": 10.0, "pp_tps": 1738.7, "gen_n": 16, "tg_tps": 66.4, "wall": 10.2, "srv_pp": 1750.5, "srv_tg": 66.0, "draft_acc": 
+multi 2 {"per_stream_tg": [68.1, 71.6], "agg_tps": 128.4, "wall": 8.0}
