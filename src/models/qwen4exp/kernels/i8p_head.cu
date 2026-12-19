@@ -317,6 +317,196 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
     if (tid == 0) vs->done = 0u;
 }
 
+#ifdef BASALT_VOLTA
+// basalt-volta: the screen with its upper edges written whole.  i8p_screen_kernel's 4-byte stores of y (a warp a row,
+// lane j column j, the rows of a column S apart) cost ~17 us a column a call on sm_70 (the row stream itself runs at the
+// card's rate: its 96 of every 128 bytes read in 64-byte DRAM granules, i.e. the whole row).  Here a block's warps are
+// the original's logical warps 8 b .. 8 b + 7 (the same grid), so at step i the block's rows 8 b + w + i S are
+// consecutive: the warps walk their rows in step, D at a time (the next D - 1 loaded ahead with their scales), park the
+// values in shared memory, and after the block's barrier write each column's eight as one 32-byte sector.  A row's
+// column sums by a halving butterfly over the warp (integers: exact in any order); the values, the chunks and their
+// maxima, the histogram and the thresholds are the original's, so every bit of y and of the scratch is.
+template <int NC>
+struct VP2 {
+    static constexpr int v = NC <= 1 ? 1 : NC <= 2 ? 2 : NC <= 4 ? 4 : 8;
+    static constexpr int lg = NC <= 1 ? 0 : NC <= 2 ? 1 : NC <= 4 ? 2 : 3;
+};
+// The NC warp sums of v, column j's in lane j: the first log2(P) steps exchange half the remaining columns, the rest
+// one value; lane bit 4 - s of the lane holding a column is its bit s from the top.
+template <int NC>
+__device__ __forceinline__ int volta_warp_sums(int (&v)[VP2<NC>::v], int lane) {
+    constexpr int P = VP2<NC>::v, L = VP2<NC>::lg;
+#pragma unroll
+    for (int s = 0; s < L; ++s) {
+        const int o = 16 >> s, half = P >> (s + 1);
+        const bool up = (lane & o) != 0;
+#pragma unroll
+        for (int j = 0; j < half; ++j) {
+            const int send = up ? v[j] : v[j + half];
+            const int keep = up ? v[j + half] : v[j];
+            v[j] = keep + __shfl_xor_sync(0xffffffffu, send, o);
+        }
+    }
+#pragma unroll
+    for (int o = 16 >> L; o > 0; o >>= 1) v[0] += __shfl_xor_sync(0xffffffffu, v[0], o);
+    if constexpr (L == 0) return v[0];
+    int src = 0;
+#pragma unroll
+    for (int s = 0; s < L; ++s) src |= ((lane >> (L - 1 - s)) & 1) << (4 - s);
+    return __shfl_sync(0xffffffffu, v[0], src);
+}
+
+constexpr int kVoltaScreenD = 2;   // rows a warp walks a group (D - 1 ahead): measured best on the V100
+
+template <int NC, int D>
+__global__ void __launch_bounds__(NT) i8p_screen_volta_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sw,
+                                                          const int8_t* x, const float* xs, float* __restrict__ y,
+                                                          int n_out, const int* __restrict__ k,
+                                                          VScratch* __restrict__ vs) {
+    constexpr int P = VP2<NC>::v;
+    static_assert(D * NC * WPB <= NT, "one write-out pass a group");
+    __shared__ __align__(16) int4 sx[kCols][2][i8p::kBlocks];
+    __shared__ int off[kCols][2];
+    __shared__ float sa[kCols];
+    __shared__ int bad[kCols];
+    __shared__ float stage[2][D][NC][WPB];
+    __shared__ bool last;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int keep = __ldg(k);   // set before the launch
+    const int S = gridDim.x * WPB, lw = blockIdx.x * WPB + warp, lw0 = blockIdx.x * WPB;
+    const int nrow = lw < n_out ? (n_out - 1 - lw) / S + 1 : 0;
+    const int nmax = lw0 < n_out ? (n_out - 1 - lw0) / S + 1 : 0;   // the block's first warp has the most rows
+    i8p::Block buf[D][2];
+    float swb[D];
+#pragma unroll
+    for (int d = 0; d < D - 1; ++d)
+        if (keep != 0 && d < nrow) {   // constant
+            load_row<false, true>(w + (size_t) (lw + d * S) * i8p::kRowBytes, lane, buf[d]);
+            swb[d] = __ldg(sw + lw + d * S);
+        }
+    pdl_wait();
+    if (keep == 0) return;   // the exact pass takes every row
+    load_x<NC>(x, sx);
+    if (tid < NC) {
+        sa[tid] = xs[tid];
+        bad[tid] = (__float_as_uint(sa[tid]) & 0x7f800000u) == 0x7f800000u;   // not finite: every row exact
+    }
+    __syncthreads();
+    for (int j = warp; j < NC; j += WPB) {   // the column sums, as i8p_screen_kernel
+        int sum = 0, sabs = 0;
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int4 v = sx[j][h][lane + 32 * i];
+                const int vv[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    sum = __dp4a(vv[c], 0x01010101, sum);
+                    sabs = __dp4a((int) __vabs4((unsigned) vv[c]), 0x01010101, sabs);
+                }
+            }
+        sum = __reduce_add_sync(0xffffffffu, sum);
+        sabs = __reduce_add_sync(0xffffffffu, sabs);
+        if (lane == 0) {
+            off[j][0] = -128 * sum + 3 * ((sum - sabs) / 2);
+            off[j][1] = -128 * sum + 3 * ((sum + sabs) / 2);
+        }
+    }
+    __syncthreads();
+    const int chunk = max(1, n_out / VTARGET);
+    int sub_cnt = 0;
+    float lmax[NC];
+#pragma unroll
+    for (int j = 0; j < NC; ++j) lmax[j] = __int_as_float(0xff800000);
+    const int lo = lane < NC ? off[lane][0] : 0, hi = lane < NC ? off[lane][1] : 0;
+    const float sal = lane < NC ? sa[lane] : 0.0f;
+    const int ow = tid % WPB, on = (tid / WPB) % NC, od = tid / (WPB * NC);   // write-out: (step, column, warp)
+    for (int i0 = 0, g = 0; i0 < nmax; i0 += D, g ^= 1) {
+#pragma unroll
+        for (int d = 0; d < D; ++d) {
+            const int i = i0 + d;
+            if (i < nrow) {
+                if (i + D - 1 < nrow) {
+                    const int e = (d + D - 1) % D;
+                    load_row<false, true>(w + (size_t) (lw + (i + D - 1) * S) * i8p::kRowBytes, lane, buf[e]);
+                    swb[e] = __ldg(sw + lw + (i + D - 1) * S);
+                }
+                uint32_t h[2][8];
+                i8p::hi6(buf[d][0], h[0]);
+                i8p::hi6(buf[d][1], h[1]);
+                int v[P];
+#pragma unroll
+                for (int j = 0; j < P; ++j) v[j] = 0;
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+                    v[j] = dot_block(h[0], sx[j][0][lane], sx[j][1][lane], 0);
+                    v[j] = dot_block(h[1], sx[j][0][lane + 32], sx[j][1][lane + 32], v[j]);
+                }
+                const int c = volta_warp_sums<NC>(v, lane);   // lane j: column j's sum of (u >> 2) x
+                if (lane < NC) {
+                    const float swr = swb[d];
+                    stage[g][d][lane][warp] = i8_value(4 * c + hi, sal, swr);
+                    const float l = i8_value(4 * c + lo, sal, swr);
+#pragma unroll
+                    for (int j = 0; j < NC; ++j)
+                        if (lane == j) lmax[j] = fmaxf(lmax[j], l);
+                }
+                if (++sub_cnt == chunk) {
+                    emit_max<NC>(lmax, bad, lane, vs);
+                    sub_cnt = 0;
+                }
+            }
+        }
+        __syncthreads();   // group g parked; buffer g ^ 1 was written out before this barrier
+        if (od < D) {
+            const int i = i0 + od, row = lw0 + ow + i * S;
+            if (i < nmax && row < n_out) y[(size_t) on * n_out + row] = stage[g][od][on][ow];
+        }
+    }
+    if (sub_cnt > 0) emit_max<NC>(lmax, bad, lane, vs);
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        last = atomicAdd(&vs->done, 1u) == gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    const unsigned want = (unsigned) min(max(keep, 1), kI8pKeepMax);
+    for (int c = warp; c < NC; c += WPB) {   // i8p_screen_kernel's thresholds
+        unsigned v[VHIST / 32], tot[VHIST / 32];
+#pragma unroll
+        for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
+#pragma unroll
+        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+        unsigned run = 0, row_v = 0;
+        int rw = -1;
+#pragma unroll
+        for (int i = VHIST / 32 - 1; i >= 0; --i)
+            if (rw < 0) {
+                if (run + tot[i] >= want) { rw = i; row_v = v[i]; }
+                else run += tot[i];
+            }
+        int bin = -1;
+        if (rw >= 0) {
+            unsigned suf = row_v;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const unsigned u = __shfl_down_sync(0xffffffffu, suf, o);
+                if (lane + o < 32) suf += u;
+            }
+            const unsigned m = __ballot_sync(0xffffffffu, run + suf >= want);
+            bin = rw * 32 + 31 - __clz((int) m);
+        }
+        if (lane == 0)
+            vs->thr[c] = bin > 0 && !bad[c] ? (float) (bin - VHIST / 2) / VBIN : __int_as_float(0xff800000);
+        for (int i = lane; i < VHIST; i += 32) vs->hist[c][i] = 0u;
+    }
+    if (tid == 0) vs->done = 0u;
+}
+#endif
+
 // One resident wave of each kernel: the screen's for eight columns at every column count (its blocks, so its
 // thresholds, do not depend on the window's width), the exact pass's for its own column count.
 template <int NC>
@@ -367,7 +557,12 @@ void launch(const uint8_t* w, const float* sw, Act x, float* y, int n_rows, int 
     int screen = 0, grid = 0;
     grids<NC>(screen, grid);
     if (k != nullptr)
+#ifdef BASALT_VOLTA   // basalt-volta: the same grid (so the same logical warps and chunks), y written whole
+        launch_pdl(i8p_screen_volta_kernel<NC, kVoltaScreenD>, dim3((unsigned) screen), dim3(NT), 0, s, w, sw, x.codes,
+                   x.scales, y, n_rows, k, vs);
+#else
         launch_pdl(i8p_screen_kernel<NC>, dim3((unsigned) screen), dim3(NT), 0, s, w, sw, x.codes, x.scales, y, n_rows, k, vs);
+#endif
     if ((long long) grid * kListCap < n_rows) grid = (n_rows + kListCap - 1) / kListCap;
     const int per_block = (n_rows + grid - 1) / grid;
     grid = (n_rows + per_block - 1) / per_block;
