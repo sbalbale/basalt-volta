@@ -5,6 +5,9 @@
 
 #include "mmq/mmq.cuh"
 #include "mmq/quantize.cuh"
+#ifdef BASALT_VOLTA
+#include "mmq/volta_hmma_nvfp4.cuh"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -334,6 +337,26 @@ void Context::run(const Product& p, void* stream) {
                         p.max_rows, opt, (const char* const*) p.w_ptrs};
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
+#ifdef BASALT_VOLTA
+    // basalt-volta: NVFP4 experts on the tensor cores with pre-scaled f16 weights (volta_hmma_nvfp4.cuh).
+    // BASALT_VOLTA_PF_HMMA=0: the dp4a MMQ.  BASALT_VOLTA_PF_HMMA_SCALED=0: the exact kernel (the MMQ's bits; it
+    // falls back to the MMQ where that splits tiles between blocks); =1: no exactness check (HMMA-truncated sums where
+    // a block's two scales are far apart).  Small products (worthwhile) and other shapes keep the MMQ path.
+    static const bool pf_hmma = [] { const char* e = std::getenv("BASALT_VOLTA_PF_HMMA"); return !(e && e[0] == '0'); }();
+    static const bool pf_scaled = [] {
+        const char* e = std::getenv("BASALT_VOLTA_PF_HMMA_SCALED");
+        return e ? e[0] == '1' : volta_hmma_nvfp4::kScaledDefault;
+    }();
+    if (pf_hmma && t == GGML_TYPE_NVFP4 && volta_hmma_nvfp4::covers(p.w_rows, p.w_cols, p.n, p.ids != nullptr) &&
+        volta_hmma_nvfp4::worthwhile(p.w_rows, p.total_rows, p.n) &&
+        (pf_scaled || !volta_hmma_nvfp4::mmq_splits(p.w_rows, p.max_rows, opt, p.n))) {
+        volta_hmma_nvfp4::launch((const char*) p.w, (const char* const*) p.w_ptrs, (const int*) p.xq, p.ids, p.bounds,
+                                 p.dst, p.w_rows, p.w_cols, p.n, p.total_rows, p.ld_dst,
+                                 (int64_t) (p.expert_bytes / ggml_type_size(t)), !pf_scaled, s);
+        ck(cudaGetLastError(), "volta_hmma_nvfp4");
+        return;
+    }
+#endif
     with_type(t, [&](auto c) { mul_mat_q_case<decltype(c)::value>(ctx, a, s); });
     ck(cudaGetLastError(), "mul_mat_q");
 }
