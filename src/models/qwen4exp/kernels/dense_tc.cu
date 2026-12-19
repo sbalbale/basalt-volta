@@ -333,6 +333,9 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
 
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
 #ifdef BASALT_VOLTA
+    // basalt-volta: Q8_0 pairs on native_q8_0_multi_volta, each output native_mmvq's bits (dense_tc's own Q8_0 tiles
+    // need 99 KB of shared memory and round differently)
+    if (t0 == 8 && t1 == 8) return n_in > 0 && n_in % 256 == 0 && n_in <= 4096;
     if (!(t0 == kNativeI8Row && t1 == kNativeI8Row && (n_in == 2048 || n_in == 4096))) return false;   // basalt-volta
 #endif
     auto ok = [&](int t) {
@@ -393,6 +396,18 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
 
 void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
                    const void* x_q8_1, int n_in, int ncols, void* stream) {
+#ifdef BASALT_VOLTA
+    if (t0 == 8 && t1 == 8) {   // basalt-volta: both in one launch, or each as native_mmvq runs it (the same bits)
+        const void* w[2] = {w0, w1};
+        float* y[2] = {y0, y1};
+        const int no[2] = {n_out0, n_out1};
+        if (!native_q8_0_multi_volta(w, y, no, 2, x_q8_1, n_in, ncols, stream)) {
+            native_mmvq(8, w0, x_q8_1, y0, n_in, n_out0, ncols, stream);
+            native_mmvq(8, w1, x_q8_1, y1, n_in, n_out1, ncols, stream);
+        }
+        return;
+    }
+#endif
     if (t0 == kNativeI8Row && t1 == kNativeI8Row && dense_sk_supported(n_in, ncols, n_out0, n_out1, w0, w1, x_q8_1)) {
         dense_sk(w0, y0, n_out0, w1, y1, n_out1, x_q8_1, n_in, ncols, stream);
         return;

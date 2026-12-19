@@ -59,6 +59,7 @@
 #include "native_mmvq_q80_mma.cuh"
 #ifdef BASALT_VOLTA
 #include "native_mmvq_q80_volta.cuh"   // basalt-volta
+#include "native_mmvq_q80d_volta.cuh"  // basalt-volta
 #endif
 
 namespace basalt::kernels {
@@ -678,6 +679,23 @@ void native_q8_0_mmvq_stream(const void* weights, const void* x_q8_1, float* y, 
     launch_check();
 }
 
+bool native_q8_0_multi_volta(const void* const* w, float* const* y, const int* n_out, int n, const void* x_q8_1, int n_in,
+                             int ncols, void* stream) {
+#ifdef BASALT_VOLTA
+    if (n < 1 || n > 3 || stream == nullptr || !q80d_ok(n_in, ncols, x_q8_1)) return false;
+    for (int i = 0; i < n; ++i)
+        if (w[i] == nullptr || y[i] == nullptr || n_out[i] < 1 || (reinterpret_cast<std::uintptr_t>(w[i]) & 15) != 0 ||
+            (reinterpret_cast<std::uintptr_t>(y[i]) & 3) != 0)
+            return false;
+    q80d_run(q80d_mats(w, y, n_out, n), static_cast<const Q81Block*>(x_q8_1), n_in, ncols, static_cast<cudaStream_t>(stream));
+    launch_check();
+    return true;
+#else
+    (void) w; (void) y; (void) n_out; (void) n; (void) x_q8_1; (void) n_in; (void) ncols; (void) stream;
+    return false;
+#endif
+}
+
 void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     small_mmvq<IQ4NLBlock, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -738,6 +756,14 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
         volta_q80_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
         launch_check();
         return;
+    }
+    // basalt-volta: 9..12 columns of wide products in one pass (native_mmvq_q80d_volta.cuh, the same bits as the tiles of
+    // eight below; 1.1-1.26x at 8192 x 2048, measured no faster elsewhere)
+    if (ggml_type == 8 && g_multi_exact && ncols >= 9 && ncols <= 12 && n_out >= 8192 && n_in <= 2048) {
+        const void* w1[1] = {weights};
+        float* y1[1] = {y};
+        const int no1[1] = {n_out};
+        if (native_q8_0_multi_volta(w1, y1, no1, 1, x_q8_1, n_in, ncols, stream)) return;
     }
 #endif
     const bool tiled = ncols > MAX_NCOLS && ggml_type != 7 && ggml_type != 16 && ggml_type != 17 && ggml_type != 18 &&

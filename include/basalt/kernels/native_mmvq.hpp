@@ -109,6 +109,13 @@ void native_q8_planes_mmvq_segments(const void* planes, int total_rows, const Q8
 // matrix read once per use, so it does not push out what the kernels around it read again. The same bits.
 void native_q8_0_mmvq_stream(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, void* stream);
 
+/// basalt-volta (sm_70 builds; elsewhere it returns false): up to three Q8_0 matrices of one q8_1 input (ncols 1..16
+/// columns of n_in, n_in a multiple of 256 up to 4096, 16-byte aligned weights and input) in one launch; matrix i's
+/// output y[i] is bitwise that of native_mmvq(8, w[i], x_q8_1, y[i], n_in, n_out[i], ncols) (native_mmvq_q80d_volta.cuh).
+/// False when the shape does not qualify (nothing launched).
+bool native_q8_0_multi_volta(const void* const* w, float* const* y, const int* n_out, int n, const void* x_q8_1, int n_in,
+                             int ncols, void* stream);
+
 void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream);
 
