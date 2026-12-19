@@ -108,6 +108,7 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
                        const basalt::kernels::QsaShapes& s);
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused = false);
 bool fused_layout(size_t T, bool src);
+bool mmq_dm_scratch(bool fused, bool fp4_fused);
 bool fp4_fused_layout(size_t T, bool src);
 bool fp4_pack();
 size_t fp4_x_bytes(size_t tokens, int64_t ne);

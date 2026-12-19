@@ -373,20 +373,45 @@ Fp4FusedPtrs fp4_fused_ptrs(void* xq, void* hq, void* gu, int64_t T, int64_t n_e
     p.blk_gate = p.blk_off + (n_expert + 1);
     return p;
 }
+// basalt-volta: a layout whose every layer runs MMQ keeps a group's FP32 gate/up rows (GU) and SwiGLU rows (H) in that
+// group's own rows of Dm instead of two buffers of T * K rows (48 KiB a prompt token at N 2048, FF 512).  A group's rows
+// [r0, r0 + nr) of Dm hold nr * N floats; GU takes nr * 2 * FF of them and H the next nr * FF.  Nothing else writes
+// those rows before the group's down product, which reads only Hq and the weights and overwrites them last (one
+// stream: gate/up, SwiGLU, quantize, down); every other group, the CPU share's tail and a peer's share write other
+// rows.  The products run unchanged (the same launches, only the destination pointer moves): no arithmetic changes.
+bool mmq_dm_scratch(bool fused, bool fp4_fused) {
+#ifdef BASALT_VOLTA
+    const MmqPlan& mp = mmq_plan();
+    return !fused && !fp4_fused && mp.any && !mp.fallback && !mp.mx8_any && !fp4_pack() && 3 * FF <= N;
+#else
+    (void) fused; (void) fp4_fused;
+    return false;
+#endif
+}
+// The dequantized-expert ring (DQ FP16 gate/up + down matrices, 48 MiB at N 2048, FF 512) serves only the FP16 path
+// (expert_fp16.cpp), which a pack whose every layer runs MMQ or MXFP8 never takes.  basalt-volta: not laid out then.
+bool dq_ring() {
+#ifdef BASALT_VOLTA
+    return mmq_plan().fallback;
+#else
+    return true;
+#endif
+}
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
     const MmqPlan& mp = mmq_plan();
     const MoeBufs mb = moe_bufs(T, n_expert, fused, fp4_fused);
+    const bool dms = mmq_dm_scratch(fused, fp4_fused);
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
     a.take<int32_t>(T * K, ok);
     if (mp.fallback) a.take<uint16_t>(T * K * N, ok);
-    a.take<float>(mb.gu, ok);
+    if (!dms) a.take<float>(mb.gu, ok);
     if (mp.fallback) a.take<uint16_t>(T * K * FF, ok);
     a.take<float>(dm_floats(T, fp4_fused), ok); a.take<uint16_t>(T * SFF, ok);
     a.take<uint16_t>(T * SFF, ok); a.take<uint16_t>(T * N, ok); a.take<float>(T, ok);
     if (mp.any || mp.mx8_any) {
         a.take<uint8_t>(mb.xq, ok);
-        a.take<float>(mb.h, ok);
+        if (!dms) a.take<float>(mb.h, ok);
         a.take<uint8_t>(mb.hq, ok);
     }
     return a.used;
@@ -486,19 +511,25 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.slot_dev = c.take<int32_t>(T * K, ok); m.src_dev = c.take<int32_t>(T * K, ok);
         const MmqPlan& mp = mmq_plan();
         m.Xs = mp.fallback ? c.take<uint16_t>(T * K * N, ok) : nullptr;
-        m.GU = c.take<float>(mb.gu, ok);
+        const bool dms = mmq_dm_scratch(fz, fp4_fz);   // GU and H in the groups' own Dm rows (expert_mmq.cpp)
+        m.GU = dms ? nullptr : c.take<float>(mb.gu, ok);
         m.Hh = mp.fallback ? c.take<uint16_t>(T * K * FF, ok) : nullptr;
         m.Dm = c.take<float>(dm_floats(T, fp4_fz), ok);
         m.sgate = c.take<uint16_t>(T * SFF, ok); m.sup = c.take<uint16_t>(T * SFF, ok);
         m.shared = c.take<uint16_t>(T * N, ok); m.sg = c.take<float>(T, ok);
         if (mp.any || mp.mx8_any) {
             m.Xq = c.take<uint8_t>(mb.xq, ok);
-            m.H = c.take<float>(mb.h, ok);
+            m.H = dms ? nullptr : c.take<float>(mb.h, ok);
             m.Hq = c.take<uint8_t>(mb.hq, ok);
+        } else {
+            m.H = nullptr;
         }
         if (base == nullptr) ok = false;
     }
-    for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok); m.dq_d[i] = o.take<uint16_t>(N * FF, ok); }
+    for (int i = 0; i < DQ; ++i) {
+        m.dq_gu[i] = dq_ring() ? o.take<uint16_t>(2 * FF * N, ok) : nullptr;
+        m.dq_d[i] = dq_ring() ? o.take<uint16_t>(N * FF, ok) : nullptr;
+    }
     if (mmq_plan().any || mmq_plan().mx8_any) {
         const MmqPlan& mp = mmq_plan();
         m.ids_identity = o.take<int32_t>(T * K, ok);
@@ -543,6 +574,20 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     if (!ok || !carve((size_t) chunk, &o)) {
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
+    }
+    {
+        const size_t T = (size_t) chunk;
+        const bool fz = fused_layout(T, m.src != nullptr), fp4_fz = fp4_fused_layout(T, m.src != nullptr);
+        const uint64_t moe = moe_set_bytes(T, m.g->n_expert, fz, fp4_fz);
+        const double kt = 1024.0 * (double) T;
+        basalt::log::info("basalt prefill", "layout: chunk %lld, %.1f KiB a token (%.0f MiB): region %.1f (gdn %.1f, "
+                          "qsa %.1f, moe %.1f, hc %.1f), %d ring slots, sel_batch %lld",
+                          (long long) chunk, (double) o.used / kt, (double) o.used / 1048576.0,
+                          (double) m.region_bytes / kt, (double) gdn_set_bytes(T, m.g->native_dense) / kt,
+                          (double) qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch,
+                                                 basalt::kernels::qsa_real_shapes(), m.qsa_bf16) / kt,
+                          (double) moe / kt, (double) hc_set_bytes(T, m.g->hc_bf16, moe) / kt, m.ring,
+                          (long long) m.sel_batch);
     }
     return true;
 }
@@ -593,7 +638,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
-    for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
+    for (int i = 0; dq_ring() && i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
     if (mmq_plan().any || mmq_plan().mx8_any) {
         const MmqPlan& mp = mmq_plan();
         o.take<int32_t>(T * K, ok);

@@ -119,24 +119,30 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
         cudaMemsetAsync(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, m.cs);
         cudaMemsetAsync(m.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, m.cs);
     }
+    // GU is indexed by the layer's absolute row (the gate/up product's bounds), H by the group's.  Without GU and H
+    // buffers (layout.cpp, mmq_dm_scratch) both sit in the group's own Dm rows, which only this group's down product
+    // writes, after SwiGLU and the quantize have read them: GU's absolute row r at Dm + r0 * N + (r - r0) * 2 * FF
+    // (a base at or above Dm, since N >= 2 * FF), H right after the group's nr GU rows.
+    float* const gu_base = m.GU != nullptr ? m.GU : m.Dm + (size_t) r0 * (size_t) (N - 2 * FF);
+    float* const h_rows = m.H != nullptr ? m.H + r0 * FF : m.Dm + (size_t) r0 * N + (size_t) nr * 2 * FF;
     mmq::Product gu;
     gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = 2 * FF; gu.w_cols = N; gu.expert_bytes = mmq_gub;
     gu.n = ngx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + j0; gu.ids = m.ids_identity;
-    gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = 2 * FF;
+    gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = gu_base; gu.ld_dst = 2 * FF;
     if (in_place) gu.w_ptrs = ptrs;
     // gate rows and up rows of two types (or, in place, not adjacent in the blob): a product each, into the two halves of GU
     if (mmq_ut != mmq_gt || (in_place && f.up_off != mmq_gb)) {
         gu.w_rows = FF;
         m.mmq_ctx->run(gu, m.cs);
-        gu.w = m.grp_gu + mmq_gb; gu.type = mmq_ut; gu.dst = m.GU + FF;
+        gu.w = m.grp_gu + mmq_gb; gu.type = mmq_ut; gu.dst = gu_base + FF;
         if (in_place) gu.w_ptrs = ptrs + mmq::kGatherGroupMax;
     }
     m.mmq_ctx->run(gu, m.cs);
     const bool scaled = lay.native && lay.fmt[(size_t) l].tail != 0;
-    mmq::swiglu(m.GU + r0 * 2 * FF, m.H + r0 * FF, nr, FF, !lay.native, m.cs,
+    mmq::swiglu(gu_base + r0 * 2 * FF, h_rows, nr, FF, !lay.native, m.cs,
                 scaled ? grp_scales(m.grp_d) : nullptr,
                 m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1), ngx, experts.scale_form());
-    mmq::quantize(m.H + r0 * FF, nullptr, m.Hq, mmq_dt, FF, FF, nr, m.cs);
+    mmq::quantize(h_rows, nullptr, m.Hq, mmq_dt, FF, FF, nr, m.cs);
     mmq::Product dn;
     dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = FF; dn.expert_bytes = mmq_db;
     dn.n = ngx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);
