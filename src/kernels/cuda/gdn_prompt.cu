@@ -42,7 +42,14 @@ struct alignas(256) Control {
     float mqk[CK * CK];
     float prefix[CK];   // exp(G_i)
     float suffix[CK];   // exp(G_last - G_i)
+#ifdef BASALT_VOLTA
+    // basalt-volta: flags[0] != 0 when the key head's q/k packet of this chunk holds FP16 codes of q, k times 2^14 (every
+    // BF16 value exactly representable, checked); 0 when it holds the BF16 values (the emulated path reads them)
+    uint32_t flags[4];
+    uint32_t pad[28];
+#else
     uint32_t pad[32];
+#endif
 };
 static_assert(sizeof(QkChunk) == 8192 && sizeof(Control) == 2304, "packet sizes");
 
@@ -123,6 +130,9 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int qh = blockIdx.x % HK, chunk = blockIdx.x / HK;
     const int start = chunk * CK, length = min(CK, T - start);
+#ifdef BASALT_VOLTA
+    bool inexact = false;
+#endif
     // the conv: thread = channel (q for warps 0 .. 3, k for 4 .. 7), sliding down the chunk's rows
     const int col = tid & (S - 1), ch = (tid < S ? 0 : HK * S) + qh * S + col;
     const float4 wv = *reinterpret_cast<const float4*>(conv_w + ch * 4);
@@ -150,12 +160,25 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
 #pragma unroll
         for (int r = 0; r < CK; ++r) {
             const float inv = rsqrtf(sm.sumsq[w0][r] + sm.sumsq[w0 + 1][r] + sm.sumsq[w0 + 2][r] + sm.sumsq[w0 + 3][r] + eps);
-            dst[vector_index(r, col)] = __float2bfloat16_rn(v[r] * inv);
+            const __nv_bfloat16 b = __float2bfloat16_rn(v[r] * inv);
+            dst[vector_index(r, col)] = b;
+#ifdef BASALT_VOLTA
+            // exact as FP16 after the power-of-two prescale 2^14 (x * 2^14 is exact in FP32; the FP16 code must give it back)
+            const float xs = __bfloat162float(b) * 16384.0f;
+            inexact |= __half2float(__float2half_rn(xs)) != xs;
+#endif
         }
     }
     if (tid < 32)
 #pragma unroll
-        for (int j = 0; j < G; ++j) sm.control[j].pad[tid] = 0;
+        for (int j = 0; j < G; ++j) {
+#ifdef BASALT_VOLTA
+            if (tid < 28) sm.control[j].pad[tid] = 0;
+            else sm.control[j].flags[tid - 28] = 0;
+#else
+            sm.control[j].pad[tid] = 0;
+#endif
+        }
     // the decays of value head qh + 16 j, lanes 16 j .. 16 j + 15
     if (tid < CK * G) {
         const int j = tid / CK, i = tid % CK, head = qh + j * HK;
@@ -174,7 +197,12 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
         const float last = __shfl_sync(mask, g, CK - 1, CK);
         sm.control[j].suffix[i] = ex2((last - g) * kLog2E);
     }
+#ifdef BASALT_VOLTA
+    const bool f16_packet = __syncthreads_or(inexact) == 0;
+    if (tid < G) sm.control[tid].flags[0] = f16_packet ? 1u : 0u;
+#else
     __syncthreads();
+#endif
     // K K^T (warp 0) and Q K^T (warp 1) from the BF16 q/k the recurrence reads
     if (tid < 64) {
         const __nv_bfloat16* a = tid < 32 ? sm.qk.k : sm.qk.q;
@@ -238,6 +266,23 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
     }
     uint4* qd = reinterpret_cast<uint4*>(qk_out + (int64_t) qh * chunks + chunk);
     const uint4* qs4 = reinterpret_cast<const uint4*>(&sm.qk);
+#ifdef BASALT_VOLTA
+    if (f16_packet) {
+#pragma unroll
+        for (int i = tid; i < (int) (sizeof(QkChunk) / 16); i += NTH) {
+            uint4 w = qs4[i];
+            uint32_t* u = reinterpret_cast<uint32_t*>(&w);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const __half2 h = __floats2half2_rn(__uint_as_float(u[k] << 16) * 16384.0f,
+                                                    __uint_as_float(u[k] & 0xffff0000u) * 16384.0f);
+                u[k] = *reinterpret_cast<const uint32_t*>(&h);
+            }
+            qd[i] = w;
+        }
+        return;
+    }
+#endif
 #pragma unroll
     for (int i = tid; i < (int) (sizeof(QkChunk) / 16); i += NTH) qd[i] = qs4[i];
 }
@@ -261,8 +306,15 @@ struct alignas(16) ControlTile {   // Control without its padding
     float mqk[CK * CK];
     float prefix[CK];
     float suffix[CK];
+#ifdef BASALT_VOLTA
+    uint32_t flags[4];
+#endif
 };
+#ifdef BASALT_VOLTA
+static_assert(sizeof(QkTile) == sizeof(QkChunk) && sizeof(ControlTile) == 2192, "tile sizes");
+#else
 static_assert(sizeof(QkTile) == sizeof(QkChunk) && sizeof(ControlTile) == 2176, "tile sizes");
+#endif
 template <class In, int DV> struct alignas(16) Stage {
     QkTile qk;
     ControlTile control;
@@ -315,13 +367,131 @@ __device__ __forceinline__ void load_bf16_at(const __nv_bfloat16* p, int key, in
 // M in TF32 A-fragment order (fragment_index).  The B operand is X transposed with FP32 kept, the inner coordinate in
 // the order 2t, 2t + 1 that M's fragments follow.
 __device__ __forceinline__ void matrix_x(float (&acc)[4], const float* m, const float (&x)[4], int lane) {
+#ifdef BASALT_VOLTA
+    // basalt-volta: on the CUDA cores, the emulated TF32 MMA's arithmetic bit for bit (TF32 operands, FP32 fmaf in the
+    // order of M's columns 0 .. 15), without the transposes and the MMA emulation's shuffles: lane (g, t) gathers
+    // X[j][2t], X[j][2t + 1] for all 16 rows j and reads rows g, g + 8 of M as 16-byte fragment words.
+    const int g = lane >> 2, t = lane & 3;
+    float xs[CK][2];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int src = j * 4 + t;
+        xs[j][0] = ::volta::tf32(__float_as_uint(__shfl_sync(0xffffffffu, x[0], src)));
+        xs[j][1] = ::volta::tf32(__float_as_uint(__shfl_sync(0xffffffffu, x[1], src)));
+        xs[j + 8][0] = ::volta::tf32(__float_as_uint(__shfl_sync(0xffffffffu, x[2], src)));
+        xs[j + 8][1] = ::volta::tf32(__float_as_uint(__shfl_sync(0xffffffffu, x[3], src)));
+    }
+#pragma unroll
+    for (int cb = 0; cb < 2; ++cb)
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float4 f = *reinterpret_cast<const float4*>(m + (cb * 32 + g * 4 + p) * 4);
+            const int j = cb * 8 + 2 * p;
+            const float r0 = ::volta::tf32(__float_as_uint(f.x)), r8 = ::volta::tf32(__float_as_uint(f.y));
+            const float s0 = ::volta::tf32(__float_as_uint(f.z)), s8 = ::volta::tf32(__float_as_uint(f.w));
+            acc[0] = fmaf(r0, xs[j][0], acc[0]); acc[1] = fmaf(r0, xs[j][1], acc[1]);
+            acc[2] = fmaf(r8, xs[j][0], acc[2]); acc[3] = fmaf(r8, xs[j][1], acc[3]);
+            acc[0] = fmaf(s0, xs[j + 1][0], acc[0]); acc[1] = fmaf(s0, xs[j + 1][1], acc[1]);
+            acc[2] = fmaf(s8, xs[j + 1][0], acc[2]); acc[3] = fmaf(s8, xs[j + 1][1], acc[3]);
+        }
+#else
     float lo0, hi0, lo1, hi1;
     transpose_fp32(x[0], x[1], lo0, hi0);
     transpose_fp32(x[2], x[3], lo1, hi1);
     const uint4 a0 = *reinterpret_cast<const uint4*>(m + lane * 4), a1 = *reinterpret_cast<const uint4*>(m + (32 + lane) * 4);
     mma_tf32(acc, a0.x, a0.y, a0.z, a0.w, __float_as_uint(lo0), __float_as_uint(hi0));
     mma_tf32(acc, a1.x, a1.y, a1.z, a1.w, __float_as_uint(lo1), __float_as_uint(hi1));
+#endif
 }
+
+#ifdef BASALT_VOLTA
+// ---- basalt-volta: the consumer's BF16 products on Volta's tensor cores (mma.sync.m8n8k4, HMMA.884).
+// Exactness: every operand is a BF16 value (8 significant bits) times a power of two, coded in FP16 (11 bits), so the
+// codes are the values exactly when they fall in FP16's range: q/k carry 2^14 (checked per chunk in the prepare kernel,
+// the packet's flags[0]), the state and Delta a power of two per value column from the column's largest |value| (checked
+// per element: the FP16 code times the inverse power must give the BF16 value back).  The tensor core multiplies codes
+// exactly and adds in FP32 (truncating, owner-approved); the sums are scaled back by the inverse powers, exact in FP32.
+// A warp whose column does not fit (more than ~32 binades of spread, NaN/Inf) takes the emulated BF16 products for that
+// product of that chunk, with the same operand values (the FP16 q/k codes decode back to the BF16 values exactly).
+__device__ __forceinline__ float pow2f(int e) { return __uint_as_float((unsigned) (127 + e) << 23); }   // |e| <= 126
+// the column's power of two: its largest |BF16 value| (bits of the largest |FP32| before rounding) lands in [2^15, 2^16)
+__device__ __forceinline__ int col_shift(unsigned max_abs_bits) {
+    const unsigned b = (unsigned) __bfloat16_as_ushort(__float2bfloat16_rn(__uint_as_float(max_abs_bits))) << 16;
+    if (b == 0) return 0;
+    const int eb = (int) (b >> 23);
+    if (eb == 0) return 100;
+    return min(100, max(-100, 15 - (eb - 127)));
+}
+__device__ __forceinline__ unsigned abs_bits(float x) { return __float_as_uint(x) & 0x7fffffffu; }
+// x0, x1 rounded to BF16 as pack_bf16x2 does, times the column powers, as an FP16 pair; bad when not exact
+__device__ __forceinline__ unsigned pack_f16s(float x0, float x1, float sc0, float sc1, float inv0, float inv1, bool& bad) {
+    const float b0 = __bfloat162float(__float2bfloat16_rn(x0)), b1 = __bfloat162float(__float2bfloat16_rn(x1));
+    const __half2 h = __floats2half2_rn(b0 * sc0, b1 * sc1);
+    bad |= (__low2float(h) * inv0 != b0) | (__high2float(h) * inv1 != b1);
+    return *reinterpret_cast<const unsigned*>(&h);
+}
+// an FP16 q/k code pair back to the BF16 pair it codes (exact)
+__device__ __forceinline__ unsigned f16q_to_bf16(unsigned u) {
+    const __half2 h = *reinterpret_cast<const __half2*>(&u);
+    const float lo = __low2float(h) * (1.0f / 16384.0f), hi = __high2float(h) * (1.0f / 16384.0f);
+    return (__float_as_uint(lo) >> 16) | (__float_as_uint(hi) & 0xffff0000u);
+}
+__device__ __forceinline__ void f16q_to_bf16(unsigned (&a)[4]) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) a[i] = f16q_to_bf16(a[i]);
+}
+// K S and Q S of one 16-key tile, A straight from the FP16 packet: lane (g, t) is the m8n8k4 A row of token
+// g + 8 (t / 2) and reads its 16 codes as two 16-byte words; instruction s takes k = 2s, 2s + 1 (word s of the first)
+// and 2 (s ^ 1) + 8, + 9 (word s ^ 1 of the second), as volta_hmma's m16n8k16 form does.  The B shuffles serve both.
+__device__ __forceinline__ unsigned word(const uint4& v, int i) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; }
+__device__ __forceinline__ void hmma_dual(float (&c1)[4], float (&c2)[4], const uint4& k_lo, const uint4& k_hi,
+                                          const uint4& q_lo, const uint4& q_hi, unsigned b0, unsigned b1, int lane) {
+    const int t = lane & 3, h = lane >> 4;
+    const uint32_t odd = t & 1;
+    const int nb = ((t & 1) + 4 * (t >> 1) + 2 * h) * 4;
+    float x[8] = {c1[0], c1[1], c1[2], c1[3], c1[0], c1[1], c1[2], c1[3]};
+    float y[8] = {c2[0], c2[1], c2[2], c2[3], c2[0], c2[1], c2[2], c2[3]};
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const uint32_t y0 = __shfl_sync(0xffffffffu, b0, nb + s), y1 = __shfl_sync(0xffffffffu, b1, nb + (s ^ 1));
+        ::volta_hmma::hmma884(x, word(k_lo, s), word(k_hi, s ^ 1), y0, y1);
+        ::volta_hmma::hmma884(y, word(q_lo, s), word(q_hi, s ^ 1), y0, y1);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        c1[i] = ::volta_hmma::self(odd, x[4 + i], x[i]);
+        c2[i] = ::volta_hmma::self(odd, y[4 + i], y[i]);
+    }
+}
+// K^T Delta of one 16-key tile into u (zeroed): lane (g, t) is the A row of key key0 + g + 8 (t / 2), its 16 token codes
+// read as halves down the packet's column and paired; k order as hmma_dual's.
+__device__ __forceinline__ void hmma_kt(float (&u)[4], const __half* k, int key, unsigned b0, unsigned b1, int lane) {
+    const int t = lane & 3, h = lane >> 4;
+    const uint32_t odd = t & 1;
+    const int nb = ((t & 1) + 4 * (t >> 1) + 2 * h) * 4;
+    const unsigned short* kk = reinterpret_cast<const unsigned short*>(k);
+    unsigned a[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        a[i] = (unsigned) kk[vector_index(2 * i, key)] | ((unsigned) kk[vector_index(2 * i + 1, key)] << 16);
+    float x[8] = {};
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const uint32_t y0 = __shfl_sync(0xffffffffu, b0, nb + s), y1 = __shfl_sync(0xffffffffu, b1, nb + (s ^ 1));
+        ::volta_hmma::hmma884(x, a[s], a[4 + (s ^ 1)], y0, y1);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) u[i] = ::volta_hmma::self(odd, x[4 + i], x[i]);
+}
+// the column maxima of a lane's columns 2t, 2t + 1 over the warp's rows (lanes g = 0 .. 7)
+__device__ __forceinline__ void col_max(unsigned& m0, unsigned& m1) {
+#pragma unroll
+    for (int o = 4; o < 32; o <<= 1) {
+        m0 = max(m0, (unsigned) __shfl_xor_sync(0xffffffffu, m0, o));
+        m1 = max(m1, (unsigned) __shfl_xor_sync(0xffffffffu, m1, o));
+    }
+}
+#endif
 
 // The producer only copies: the q/k and control packets and the stripe's raw value rows (zero past T).
 template <class In, int HV, int DV>
@@ -352,6 +522,63 @@ __device__ __forceinline__ void produce(ChunkShared<In, DV>& sm, const In* __res
         mbar_arrive_cp_async(&sm.full[slot]);
     }
 }
+#ifdef BASALT_VOLTA
+// basalt-volta: the producer without cp.async.  The emulated cp.async is a load then a shared store behind a memory
+// clobber, so the loads of a chunk ran one global latency after another; here each lane issues a batch of 16-byte
+// loads before storing any, and the lanes' 32 arrivals on the full barrier are one update after a warp sync.
+template <class In, int HV, int DV>
+__device__ __forceinline__ void produce_volta(ChunkShared<In, DV>& sm, const In* __restrict__ qkv, const QkChunk* __restrict__ qk,
+                                              const Control* __restrict__ ctl, int head, int vstart, int chunks, int T, int lane) {
+    constexpr int C = conv_channels<HV>();
+    constexpr int PER_ROW = DV * (int) sizeof(In) / 16, EL = 16 / (int) sizeof(In);
+    constexpr int NQ = (int) (sizeof(QkTile) / 16), NC = (int) (sizeof(ControlTile) / 16), NV = CK * PER_ROW;
+    constexpr int N = NQ + NC + NV, PER = (N + 31) / 32, B = 8;
+    const QkChunk* qsrc = qk + (int64_t) (head % HK) * chunks;
+    const Control* csrc = ctl + (int64_t) head * chunks;
+    const In* vsrc = qkv + 2 * HK * S + head * S + vstart;
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int slot = chunk % ST;
+        if (chunk >= ST) mbar_wait(&sm.empty[slot], ((chunk / ST) - 1) & 1);
+        Stage<In, DV>& st = sm.stage[slot];
+        const uint4* qs = reinterpret_cast<const uint4*>(qsrc + chunk);
+        const uint4* cs = reinterpret_cast<const uint4*>(csrc + chunk);
+        uint4* qd = reinterpret_cast<uint4*>(&st.qk);
+        uint4* cd = reinterpret_cast<uint4*>(&st.control);
+#pragma unroll
+        for (int b0 = 0; b0 < PER; b0 += B) {
+            uint4 v[B];
+#pragma unroll
+            for (int j = 0; j < B; ++j) {
+                const int i = lane + 32 * (b0 + j);
+                v[j] = make_uint4(0, 0, 0, 0);
+                if (b0 + j < PER && i < N) {
+                    if (i < NQ) v[j] = __ldg(qs + i);
+                    else if (i < NQ + NC) v[j] = __ldg(cs + (i - NQ));
+                    else {
+                        const int k = i - NQ - NC, row = k / PER_ROW, col = (k % PER_ROW) * EL, t = chunk * CK + row;
+                        if (t < T) v[j] = __ldg(reinterpret_cast<const uint4*>(vsrc + (int64_t) t * C + col));
+                    }
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < B; ++j) {
+                const int i = lane + 32 * (b0 + j);
+                if (b0 + j < PER && i < N) {
+                    if (i < NQ) qd[i] = v[j];
+                    else if (i < NQ + NC) cd[i - NQ] = v[j];
+                    else {
+                        const int k = i - NQ - NC, row = k / PER_ROW, col = (k % PER_ROW) * EL;
+                        *reinterpret_cast<uint4*>(st.value + value_index<DV>(row, col)) = v[j];
+                    }
+                }
+            }
+        }
+        __threadfence_block();
+        __syncwarp();
+        if (lane == 0) ::volta::mbar_update(smem_addr(&sm.full[slot]), 32, 0);
+    }
+}
+#endif
 
 __device__ __forceinline__ float2 ld2(const float* p) { return *reinterpret_cast<const float2*>(p); }
 __device__ __forceinline__ float2 ld2(const __nv_bfloat16* p) { return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(p)); }
@@ -392,11 +619,51 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
         const ControlTile& p = sg.control;
         float hist_acc[4] = {}, pred[4] = {};
         // pred = K S and hist = Q S (BF16 MMA, the state rounded to BF16 as their shared B operand)
+#ifdef BASALT_VOLTA
+        const bool f16_packet = p.flags[0] != 0;
+        bool emulate = !f16_packet;
+        if (f16_packet) {
+            unsigned m0 = 0, m1 = 0;
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                m0 = max(m0, max(abs_bits(st[m][0]), abs_bits(st[m][2])));
+                m1 = max(m1, max(abs_bits(st[m][1]), abs_bits(st[m][3])));
+            }
+            col_max(m0, m1);
+            const int e0 = col_shift(m0), e1 = col_shift(m1);
+            const float sc0 = pow2f(e0), sc1 = pow2f(e1), inv0 = pow2f(-e0), inv1 = pow2f(-e1);
+            bool bad = false;
+            const int arow = g + 8 * (t >> 1);
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                const uint4 k_lo = *reinterpret_cast<const uint4*>(sg.qk.k + vector_index(arow, m * 16));
+                const uint4 k_hi = *reinterpret_cast<const uint4*>(sg.qk.k + vector_index(arow, m * 16 + 8));
+                const uint4 q_lo = *reinterpret_cast<const uint4*>(sg.qk.q + vector_index(arow, m * 16));
+                const uint4 q_hi = *reinterpret_cast<const uint4*>(sg.qk.q + vector_index(arow, m * 16 + 8));
+                const unsigned b0 = movmatrix_t(pack_f16s(st[m][0], st[m][1], sc0, sc1, inv0, inv1, bad));
+                const unsigned b1 = movmatrix_t(pack_f16s(st[m][2], st[m][3], sc0, sc1, inv0, inv1, bad));
+                hmma_dual(pred, hist_acc, k_lo, k_hi, q_lo, q_hi, b0, b1, lane);
+            }
+            emulate = __any_sync(0xffffffffu, bad);
+            if (!emulate) {
+                const float u0 = pow2f(-14 - e0), u1 = pow2f(-14 - e1);
+                pred[0] *= u0; pred[1] *= u1; pred[2] *= u0; pred[3] *= u1;
+                hist_acc[0] *= u0; hist_acc[1] *= u1; hist_acc[2] *= u0; hist_acc[3] *= u1;
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) pred[i] = hist_acc[i] = 0.0f;
+            }
+        }
+        if (emulate)
+#endif
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
             unsigned ka[4], qa[4];
             load_bf16_a(sg.qk.k, m * 16, lane, ka);
             load_bf16_a(sg.qk.q, m * 16, lane, qa);
+#ifdef BASALT_VOLTA
+            if (f16_packet) { f16q_to_bf16(ka); f16q_to_bf16(qa); }
+#endif
             const unsigned b0 = movmatrix_t(pack_bf16x2(st[m][0], st[m][1]));
             const unsigned b1 = movmatrix_t(pack_bf16x2(st[m][2], st[m][3]));
             mma_bf16(pred, ka[0], ka[1], ka[2], ka[3], b0, b1);
@@ -434,6 +701,31 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
                 *reinterpret_cast<__nv_bfloat162*>(o + (int64_t) 8 * HV * S) = __floats2bfloat162_rn(hist_acc[2] * scale, hist_acc[3] * scale);
         }
         // S = decay S + K^T diag(suffix) Delta; the state stays FP32, Delta goes to BF16 for this product only
+#ifdef BASALT_VOLTA
+        bool emulate_s = !f16_packet;
+        if (f16_packet) {
+            const float x0 = d[0] * p.suffix[g], x1 = d[1] * p.suffix[g], x2 = d[2] * p.suffix[g + 8], x3 = d[3] * p.suffix[g + 8];
+            unsigned m0 = max(abs_bits(x0), abs_bits(x2)), m1 = max(abs_bits(x1), abs_bits(x3));
+            col_max(m0, m1);
+            const int e0 = col_shift(m0), e1 = col_shift(m1);
+            const float sc0 = pow2f(e0), sc1 = pow2f(e1), inv0 = pow2f(-e0), inv1 = pow2f(-e1);
+            bool bad = false;
+            const unsigned hb0 = movmatrix_t(pack_f16s(x0, x1, sc0, sc1, inv0, inv1, bad));
+            const unsigned hb1 = movmatrix_t(pack_f16s(x2, x3, sc0, sc1, inv0, inv1, bad));
+            emulate_s = __any_sync(0xffffffffu, bad);
+            if (!emulate_s) {
+                const float u0 = pow2f(-14 - e0), u1 = pow2f(-14 - e1), decay = p.prefix[CK - 1];
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    float u[4];
+                    hmma_kt(u, reinterpret_cast<const __half*>(sg.qk.k), m * 16 + g + 8 * (t >> 1), hb0, hb1, lane);
+                    st[m][0] = fmaf(u[0], u0, st[m][0] * decay); st[m][1] = fmaf(u[1], u1, st[m][1] * decay);
+                    st[m][2] = fmaf(u[2], u0, st[m][2] * decay); st[m][3] = fmaf(u[3], u1, st[m][3] * decay);
+                }
+            }
+        }
+        if (emulate_s) {
+#endif
         const unsigned db0 = movmatrix_t(pack_bf16x2(d[0] * p.suffix[g], d[1] * p.suffix[g]));
         const unsigned db1 = movmatrix_t(pack_bf16x2(d[2] * p.suffix[g + 8], d[3] * p.suffix[g + 8]));
         const float decay = p.prefix[CK - 1];
@@ -442,8 +734,14 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
             st[m][0] *= decay; st[m][1] *= decay; st[m][2] *= decay; st[m][3] *= decay;
             unsigned af[4];
             load_bf16_at(sg.qk.k, m * 16, lane, af);
+#ifdef BASALT_VOLTA
+            if (f16_packet) f16q_to_bf16(af);
+#endif
             mma_bf16(st[m], af[0], af[1], af[2], af[3], db0, db1);
         }
+#ifdef BASALT_VOLTA
+        }
+#endif
         __syncwarp();
         if (lane == 0) mbar_arrive(&sm.empty[slot]);
     }
@@ -477,7 +775,11 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
         ::volta::fence_async();
     }
     __syncthreads();
+#ifdef BASALT_VOLTA
+    if (warp == NC) produce_volta<In, HV, DV>(sm, qkv, qk, ctl, head, vstart, chunks, T, lane);
+#else
     if (warp == NC) produce<In, HV, DV>(sm, qkv, qk, ctl, head, vstart, chunks, T, lane);
+#endif
     else consume<In, HV, DV>(sm, state, hist, conv_w, y, head, vstart, chunks, T, warp, lane);
 }
 
