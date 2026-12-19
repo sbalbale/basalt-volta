@@ -57,6 +57,9 @@
 #include "native_mmvq_staged.cuh"
 #include "native_mmvq_iq4xs_mma.cuh"
 #include "native_mmvq_q80_mma.cuh"
+#ifdef BASALT_VOLTA
+#include "native_mmvq_q80_volta.cuh"   // basalt-volta
+#endif
 
 namespace basalt::kernels {
 
@@ -704,6 +707,14 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     if (ggml_type == kNativeI8Row) return native_i8row_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
     if (ggml_type == 46) return native_mxfp8_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
     if (ggml_type == 30) return native_bf16_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+#ifdef BASALT_VOLTA
+    // basalt-volta: Q8_0 at 3..8 columns of wide products, bitwise the exact layout below (native_mmvq_q80_volta.cuh)
+    if (ggml_type == 8 && g_multi_exact && stream && y && ((uintptr_t) y & 3) == 0 &&
+        volta_q80_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
+        launch_check();
+        return;
+    }
+#endif
     const bool tiled = ncols > MAX_NCOLS && ggml_type != 7 && ggml_type != 16 && ggml_type != 17 && ggml_type != 18 &&
                        ggml_type != 21 && ggml_type != 22 && ggml_type != 29;
     if (tiled) {
