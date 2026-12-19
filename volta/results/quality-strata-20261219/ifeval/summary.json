@@ -1,0 +1,48 @@
+{
+ "bench": "ifeval",
+ "model": "qwen4-35b-a3b-strata-256k",
+ "url": "http://127.0.0.1:8080/v1",
+ "n": 541,
+ "n_planned": 541,
+ "prompt_strict": {
+  "acc": 0.8059149722735675,
+  "wilson95": [
+   0.7704785943208506,
+   0.8370374250139431
+  ],
+  "n": 541
+ },
+ "inst_strict": {
+  "acc": 0.8669064748201439,
+  "wilson95": [
+   0.8421620967191292,
+   0.8882862362354531
+  ],
+  "n": 834,
+  "note": "instruction-level Wilson CI ignores clustering by prompt; compare.py bootstraps by prompt"
+ },
+ "prompt_loose": {
+  "acc": 0.8428835489833642,
+  "wilson95": [
+   0.8098130962182817,
+   0.871118756268753
+  ],
+  "n": 541
+ },
+ "inst_loose": {
+  "acc": 0.894484412470024,
+  "wilson95": [
+   0.8717944651728776,
+   0.9135568470560688
+  ],
+  "n": 834,
+  "note": "instruction-level Wilson CI ignores clustering by prompt; compare.py bootstraps by prompt"
+ },
+ "truncated": 8,
+ "empty": 1,
+ "settings": {
+  "thinking": "on",
+  "max_tokens": 8192,
+  "seed": 1234
+ }
+}

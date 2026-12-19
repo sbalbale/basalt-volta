@@ -1,0 +1,24 @@
+== strata mmlu_pro 2026-12-19T10:17:15+00:00 -> results/strata/mmlu_pro (log logs/strata-mmlu_pro.log)
+   done in 4729s
+     "max_tokens": 12288,
+     "seed": 1234
+    }
+   }
+== strata ifeval 2026-12-19T11:36:04+00:00 -> results/strata/ifeval (log logs/strata-ifeval.log)
+   done in 8361s
+     "max_tokens": 8192,
+     "seed": 1234
+    }
+   }
+== strata ruler 2026-12-19T13:55:25+00:00 -> results/strata/ruler (log logs/strata-ruler.log)
+   done in 2895s
+     "profile": "greedy",
+     "plan": "32k:8,128k:4,230k:3"
+    }
+   }
+== strata kld 2026-12-19T14:43:40+00:00 -> results/strata/kld (log logs/strata-kld.log)
+   done in 2220s
+     "top": 20,
+     "seed": 1234
+    }
+   }

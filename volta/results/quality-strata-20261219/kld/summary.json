@@ -1,0 +1,23 @@
+{
+ "bench": "kld",
+ "model": "qwen4-35b-a3b-strata-256k",
+ "url": "http://127.0.0.1:8080/v1",
+ "mode": "chat",
+ "logprobs": true,
+ "n": 2048,
+ "next_token_acc": 0.1474609375,
+ "wilson95": [
+  0.1327648707944574,
+  0.1634771003206618
+ ],
+ "target_in_topk": 0.6328125,
+ "nll_mean_when_in_topk": 3.968651533950617,
+ "topk_mass_mean": 0.9807417787285053,
+ "settings": {
+  "ctx": 1024,
+  "chunks": 16,
+  "stride": 4,
+  "top": 20,
+  "seed": 1234
+ }
+}
