@@ -525,6 +525,21 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
     }
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+#ifdef BASALT_VOLTA
+    if (ncols == 1 && n_in == 2048) {   // basalt-volta: the decode gate/up, 16 rows a block (the same bits)
+        constexpr int RPB = kI8gGuR * kI8gGuW;
+        int e = 0;
+        for (int i = 0; i < 3; ++i) {
+            const int k = i < n ? i : n - 1;
+            if (i < n) e += (mats[k].n_out + RPB - 1) / RPB;
+            m.end[i] = e;
+        }
+        launch_pdl(i8row_gemv2_kernel<1, false, kI8gGuR, kI8gGuW, 4>, dim3(unsigned(e)), dim3(32 * kI8gGuW), 0, s, m, x, n_in,
+                   (const float*) nullptr, (const float*) nullptr);
+        launch_check();
+        return;
+    }
+#endif
     switch (ncols) {
     case 1: launch_pdl(native_i8row_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
     case 2: launch_pdl(native_i8row_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, (const float*) nullptr, (const float*) nullptr); break;
@@ -556,6 +571,16 @@ void native_i8row_swiglu_down(const float* gate, const float* up, const void* we
     }
     const auto s = static_cast<cudaStream_t>(stream);
     const size_t smem = std::size_t(ncols) * (n_in / 32) * sizeof(Q81Block);
+#ifdef BASALT_VOLTA
+    if (ncols == 1 && n_in == 512) {   // basalt-volta: the decode shared-expert down, 32 rows a block (the same bits)
+        constexpr int RPB = kI8gDnR * kI8gDnW;
+        for (int i = 0; i < 3; ++i) m.end[i] = (n_out + RPB - 1) / RPB;
+        launch_pdl(i8row_gemv2_kernel<1, true, kI8gDnR, kI8gDnW, 1>, dim3(unsigned(m.end[0])), dim3(32 * kI8gDnW), smem, s, m,
+                   (const Q81Block*) nullptr, n_in, gate, up);
+        launch_check();
+        return;
+    }
+#endif
     switch (ncols) {
     case 1: launch_pdl(native_i8row_gemv_kernel<1, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;
     case 2: launch_pdl(native_i8row_gemv_kernel<2, true>, dim3(unsigned(end)), dim3(128), smem, s, m, (const Q81Block*) nullptr, n_in, gate, up); break;

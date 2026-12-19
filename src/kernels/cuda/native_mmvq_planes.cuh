@@ -544,6 +544,118 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
     }
 }
 
+#ifdef BASALT_VOLTA
+// basalt-volta: native_i8row_gemv_kernel's one-column decode shapes, R rows a warp (row r of a warp's R: block row
+// r * WPC + warp), WPC warps a block.  Each row's arithmetic is the original's (the same loads, dots, shuffles and fmaf
+// chains in the same order, the same final sums), so its bits are; only more rows share a block (and, with SW, the
+// block's quantized SwiGLU input: the same q8_1 bits, one warp a 32-value block as before), and the matrix pointers are
+// taken by select instead of a dynamic index into the parameter arrays (which put a 96-byte copy on the stack).
+template <int NC, bool SW, int R, int WPC, int B>
+__global__ void __launch_bounds__(32 * WPC) i8row_gemv2_kernel(I8Mats m, const Q81Block* x, int n_in, const float* gate,
+                                                              const float* up) {
+    extern __shared__ Q81Block i8row2_xs[];
+    const int bx = int(blockIdx.x), k = bx < m.end[0] ? 0 : bx < m.end[1] ? 1 : 2;
+    const int lane = threadIdx.x & 31, warp = int(threadIdx.x >> 5);
+    const int start = k == 0 ? 0 : k == 1 ? m.end[0] : m.end[1];
+    const int n_out = k == 0 ? m.n_out[0] : k == 1 ? m.n_out[1] : m.n_out[2];
+    const int8_t* wk = k == 0 ? m.w[0] : k == 1 ? m.w[1] : m.w[2];
+    const float* sk = k == 0 ? m.s[0] : k == 1 ? m.s[1] : m.s[2];
+    float* yk = k == 0 ? m.y[0] : k == 1 ? m.y[1] : m.y[2];
+    const int nb = n_in / 32, steps = n_in / 512;
+    int row[R];
+    const uint8_t* wr[R];
+#pragma unroll
+    for (int q = 0; q < R; ++q) {
+        row[q] = (bx - start) * R * WPC + q * WPC + warp;
+        const int r = row[q] < n_out ? row[q] : n_out - 1;
+        wr[q] = reinterpret_cast<const uint8_t*>(wk + (size_t) r * n_in) + 16 * lane;
+    }
+    const int b = lane >> 1, h = lane & 1, src = 2 * (lane & 3);
+    float acc[R][NC];
+#pragma unroll
+    for (int q = 0; q < R; ++q)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[q][c] = 0.0f;
+    for (int s0 = 0; s0 < steps; s0 += B) {
+        uint4 wq[R][B];
+#pragma unroll
+        for (int i = 0; i < B; ++i)
+#pragma unroll
+            for (int q = 0; q < R; ++q)
+                if (s0 + i < steps) wq[q][i] = i8_stream16(wr[q] + (size_t) (s0 + i) * 512);
+        if (s0 == 0) {
+            pdl_launch_dependents();
+            pdl_wait();
+            if constexpr (SW) {
+                constexpr int U = 4;
+                for (int j0 = warp; j0 < NC * nb; j0 += WPC * U) {
+                    float gv[U], uv[U];
+#pragma unroll
+                    for (int t = 0; t < U; ++t) {
+                        const int j = j0 + WPC * t;
+                        if (j < NC * nb) {
+                            gv[t] = gate[j * 32 + lane];
+                            uv[t] = up[j * 32 + lane];
+                        }
+                    }
+#pragma unroll
+                    for (int t = 0; t < U; ++t) {
+                        const int j = j0 + WPC * t;
+                        if (j < NC * nb) {
+                            const float gi = gv[t];
+                            const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), uv[t]);
+                            const float amax = warp_max(fabsf(xi));
+                            const float sum = warp_sum(xi);
+                            const float d = q8_1_finite(amax / 127.0f);
+                            i8row2_xs[j].qs[lane] = q8_1_quant(xi, d, amax);
+                            if (lane == 0) i8row2_xs[j].ds = q8_1_ds(d, sum);
+                        }
+                    }
+                }
+                __syncthreads();
+                x = i8row2_xs;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < B; ++i) {
+            if (s0 + i >= steps) break;
+            const int kb = (s0 + i) * 16 + b;
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const Q81Block* xb = x + (size_t) c * nb + kb;
+                const int* u = reinterpret_cast<const int*>(xb->qs) + 4 * h;
+                const int u0 = u[0], u1 = u[1], u2 = u[2], u3 = u[3];
+                const float dx = __low2float(xb->ds);
+#pragma unroll
+                for (int q = 0; q < R; ++q) {
+                    int v = DP4A(int(wq[q][i].x), u0, DP4A(int(wq[q][i].y), u1, DP4A(int(wq[q][i].z), u2, DP4A(int(wq[q][i].w), u3, 0))));
+                    v += __shfl_xor_sync(0xffffffffu, v, 1);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int vj = __shfl_sync(0xffffffffu, v, src + 8 * j);
+                        const float dj = __shfl_sync(0xffffffffu, dx, src + 8 * j);
+                        acc[q][c] = fmaf(dj, float(vj), acc[q][c]);
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < R; ++q) {
+        const bool valid = row[q] < n_out;
+        const float sc = valid ? __ldg(sk + row[q]) : 0.0f;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float s01 = __fadd_rn(acc[q][c], __shfl_down_sync(0xffffffffu, acc[q][c], 1));
+            const float s23 = __shfl_down_sync(0xffffffffu, s01, 2);
+            if (valid && lane == 0) yk[(size_t) c * n_out + row[q]] = __fmul_rn(__fadd_rn(s01, s23), sc);
+        }
+    }
+}
+constexpr int kI8gGuR = 1, kI8gGuW = 16;   // gate/up (K 2048): 16 rows a block
+constexpr int kI8gDnR = 2, kI8gDnW = 16;   // SwiGLU down (K 512): 32 rows a block
+#endif
+
 template<int CT, int CG, int RW, int MT, class W>
 void launch_q8p_chain_as(const W& w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
