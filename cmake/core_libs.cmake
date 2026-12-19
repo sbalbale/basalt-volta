@@ -378,12 +378,3 @@ if(BUILD_TESTING)
   set_tests_properties(kv_arena_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   endif()
 endif()
-
-# Volta build-time diet: the MMQ instances of GGUF types none of our packs use (the NVFP4 pack and UD-Q6_K_XL need
-# q2_0/q4_k/q5_k/q6_k/q8_0/nvfp4) take ~25 min each in ptxas at sm_70.  Compile them with ptxas -O0: still correct,
-# just slow if ever used.  -DBASALT_VOLTA_FULL_MMQ=ON restores full optimization.
-if(BASALT_VOLTA AND NOT BASALT_VOLTA_FULL_MMQ)
-  foreach(t iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs mxfp4 q5_0 q5_1 q2_k q3_k)
-    set_property(SOURCE ${CMAKE_SOURCE_DIR}/src/prefill/mmq/instances/mmq_${t}.cu APPEND PROPERTY COMPILE_OPTIONS "-Xptxas=-O0")
-  endforeach()
-endif()
