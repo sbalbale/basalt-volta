@@ -348,10 +348,17 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                 ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
         case GGML_TYPE_NVFP4:   // one scale per 16 values: the Q3_K-layout dot
+#ifdef BASALT_VOLTA
+            return ggml_cuda_mmq_util_funcs(
+                ggml_cuda_mmq_load_tiles_nvfp4<type, J, fallback>,
+                ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a_volta<type, J, fallback>,
+                ggml_cuda_mmq_write_back_dp4a_volta<type, J, fallback>);
+#else
             return ggml_cuda_mmq_util_funcs(
                 ggml_cuda_mmq_load_tiles_nvfp4<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+#endif
         default:
             return ggml_cuda_mmq_util_funcs(nullptr, nullptr, nullptr);
     }

@@ -369,3 +369,92 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         }
     }
 }
+
+#ifdef BASALT_VOLTA
+// basalt-volta: the per-16-scale (Q3_K-layout) dot on CUDA cores with dp4a, without the emulated int8 mma (whose
+// fragment shuffles cost more than its dp4a).  The tile layouts are the mma path's; thread (x, y) owns rows
+// i = i0 + x (i0 a multiple of 32) and columns j = j0 + y (j0 a multiple of nwarps), sum[(j0/nwarps)*(I/32) + i0/32].
+// Each 16-value partial sum is the same exact int32 as the mma's, then the mma path's float operations per 32 values
+// (sum += dB*(C0*dA0 + C1*dA1), contracted as t = C0*dA0, fma(C1, dA1, t), fma(dB, ., sum)): the same bits.  The dp4a
+// chains start at the bits of 1.5*2^23 (|C| < 2^22), so F = 1.5*2^23 + C exactly; C1 = F1 - 1.5*2^23, and C0*dA0 is
+// fma(F0, dA0, -1.5*2^23*dA0), one rounding of the exact product, its addend exact (dA has at most 4 significant bits).
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a_volta(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+    constexpr int ni          = I / warp_size;
+    constexpr int kMagic      = 0x4B400000;   // 12582912.0f
+    static_assert(sram_stride % 4 == 0 && MMQ_TILE_Y_K % 4 == 0, "16-byte rows");
+
+    const int   * x_qs = x;
+    const float * x_df = (const float *) x + 2*MMQ_TILE_NE_K;
+    const int   * y_qs = y + 4;
+    const float * y_df = (const float *) y;
+
+#pragma unroll
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 8) {
+        const int k0 = k00 + k01;
+        int4   xa[ni], xb[ni];
+        float2 dA[ni];
+        float  nM[ni];
+#pragma unroll
+        for (int n = 0; n < ni; ++n) {
+            const int i = n*warp_size + threadIdx.x;
+            xa[n] = *(const int4   *) (x_qs + i*sram_stride + k0);
+            xb[n] = *(const int4   *) (x_qs + i*sram_stride + k0 + 4);
+            dA[n] = *(const float2 *) (x_df + i*sram_stride + k0/4);
+            nM[n] = -12582912.0f * dA[n].x;   // exact: dA has at most 4 significant bits
+        }
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += nwarps) {
+            const int j = j0 + threadIdx.y;
+            const int4  ya = *(const int4 *) (y_qs + j*MMQ_TILE_Y_K + k01);
+            const int4  yb = *(const int4 *) (y_qs + j*MMQ_TILE_Y_K + k01 + 4);
+            const float dB = y_df[j*MMQ_TILE_Y_K + k01/8];
+#pragma unroll
+            for (int n = 0; n < ni; ++n) {
+                int c0 = kMagic, c1 = kMagic;
+                c0 = ggml_cuda_dp4a(xa[n].x, ya.x, c0);
+                c0 = ggml_cuda_dp4a(xa[n].y, ya.y, c0);
+                c0 = ggml_cuda_dp4a(xa[n].z, ya.z, c0);
+                c0 = ggml_cuda_dp4a(xa[n].w, ya.w, c0);
+                c1 = ggml_cuda_dp4a(xb[n].x, yb.x, c1);
+                c1 = ggml_cuda_dp4a(xb[n].y, yb.y, c1);
+                c1 = ggml_cuda_dp4a(xb[n].z, yb.z, c1);
+                c1 = ggml_cuda_dp4a(xb[n].w, yb.w, c1);
+                // C0*dA0 rounded once: (C0 + 1.5*2^23)*dA0 - 1.5*2^23*dA0 in one fma, its addend exact
+                const float t  = fmaf(__int_as_float(c0), dA[n].x, nM[n]);
+                const float C1 = __int_as_float(c1) - 12582912.0f;
+                sum[(j0/nwarps)*ni + n] += dB*(C1*dA[n].y + t);
+            }
+        }
+    }
+}
+
+template<ggml_type type, int J, bool fallback>
+static __device__ __forceinline__ void ggml_cuda_mmq_write_back_dp4a_volta(
+            const float * __restrict__ sum, const int * __restrict__ ids_dst, float * __restrict__ dst,
+            const int stride, const int i_max, const int j_max) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
+    constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback);
+    constexpr int ni        = I / warp_size;
+#pragma unroll
+    for (int j0 = 0; j0 < J; j0 += nwarps) {
+        const int j = j0 + threadIdx.y;
+        if (j > j_max) {
+            return;
+        }
+#pragma unroll
+        for (int n = 0; n < ni; ++n) {
+            const int i = n*warp_size + threadIdx.x;
+            if (fallback && i > i_max) {
+                continue;
+            }
+            dst[ids_dst[j]*stride + i] = sum[(j0/nwarps)*ni + n];
+        }
+    }
+}
+#endif  // BASALT_VOLTA
