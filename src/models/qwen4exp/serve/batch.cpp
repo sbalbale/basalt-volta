@@ -84,6 +84,7 @@ bool Engine::round_begin(int running, std::string& e) {
     Host::mark(-1);
     apply_pending(o.reproducible);   // --reproducible: swaps take their next phase at each round
     Host::mark(Host::kApplyPending);
+    warm_rounds();
     if (batch_adapt) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;

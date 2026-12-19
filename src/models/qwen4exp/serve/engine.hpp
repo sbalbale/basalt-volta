@@ -144,6 +144,18 @@ uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeomet
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
                             const std::vector<int32_t>& host_res, const std::vector<uint8_t>& loan_experts,
                             int64_t n_expert, const basalt::core::PeerExperts& peer);
+/// The warm burst after a long prompt (Engine::warm_burst), from the environment:
+/// BASALT_VOLTA_WARM_BURST: at most this many experts swapped in right after a prompt (default 3000, 0: off);
+/// BASALT_VOLTA_WARM_MIN: only after a prompt read of at least this many rows (default 2048);
+/// BASALT_VOLTA_WARM_W: the prompt's routing counts are worth this many decode tokens of usage in its ranking (64);
+/// BASALT_VOLTA_WARM_KEEP: the share of the earlier usage the ranking keeps (default 1: the experts the last decode
+/// used stay unless the prompt outweighs them);
+/// BASALT_VOLTA_WARM_AT: windows after the prompt at which more bursts run, ranked on the usage then (comma list).
+int64_t warm_burst_cap();
+int64_t warm_burst_min();
+const std::vector<int>& warm_burst_at();
+float warm_weight();
+float warm_keep();
 
 
 class Session;
@@ -553,6 +565,15 @@ private:
     bool xq_round();
     bool xq_advance(bool wait);
     bool xq_drain();
+    /// After a prompt read of `rows` rows alone: the CPU experts `rank_usage` (else the usage) ranks above the coldest
+    /// resident ones are copied in now, at the link's speed, instead of a few per round over the first windows.
+    bool warm_burst(int64_t rows, std::string& e, const std::vector<float>* rank_usage = nullptr);
+    /// Bursts due in the first windows after a long prompt, ranked on the routing those windows did
+    /// (BASALT_VOLTA_WARM_AT): the windows' counts at which each runs, the prompt's rows, the windows since it.
+    std::vector<int> warm_at_{};
+    int64_t warm_rows_ = 0;
+    int warm_win_ = 0;
+    void warm_rounds();
     void save_profile(const char* why);
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
     int32_t loan_plan(const PfPart& p, int64_t live, int64_t& chunk);

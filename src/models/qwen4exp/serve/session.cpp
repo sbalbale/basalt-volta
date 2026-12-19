@@ -4,6 +4,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
+#include <algorithm>
 #include <utility>
 #include <vector>
 
@@ -834,9 +835,25 @@ void Session::end_prompt() {
     // image position table is the next picture read's
     if (!e_.mrope_host.empty()) (void) e_.vis_set(b_, e_.vis_slot[(size_t) b_].imgs, false, err);
     // a request decoded alone starts its adaptation from the experts its own prompt routed to
-    if (!hist.empty() && e_.slots_running_ <= 1)
+    e_.warm_at_.clear();
+    if (!hist.empty() && e_.slots_running_ <= 1) {
+        // A long prompt's decode routes much like the prompt did (a long context steers its routing): the experts the
+        // prompt routed to most take the coldest slots at once (warm_burst), ranked on the earlier usage kept by
+        // warm_keep() plus the prompt's counts worth warm_weight() tokens; then the usage is seeded as before, which
+        // now credits them as residents.  Measured on Q6 at 230k: the first turn's hit 58% -> 72%, and a re-read of a
+        // context whose decode the cache already learned keeps its hit (warm_keep 1).
+        if (hist_tokens >= warm_burst_min() && warm_burst_cap() > 0 && e_.drive.d.usage.size() == hist.size()) {
+            std::vector<float> rank(e_.drive.d.usage);
+            const float keep = warm_keep(), scale = warm_weight() / (float) hist_tokens;
+            for (size_t i = 0; i < rank.size(); ++i) rank[i] = keep * rank[i] + scale * (float) hist[i];
+            if (!e_.warm_burst(hist_tokens, err, &rank)) basalt::log::warn("basalt serve", "warm burst: %s", err.c_str());
+        }
         seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.loan_return_.state.protected_experts,
                                e_.g.n_expert, e_.peer);
+        e_.warm_win_ = 0;
+        e_.warm_rows_ = hist_tokens;
+        if (hist_tokens >= warm_burst_min()) e_.warm_at_ = warm_burst_at();
+    }
 }
 
 Result Session::round_begin(int running) {

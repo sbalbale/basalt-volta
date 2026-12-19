@@ -3,6 +3,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
 
+#include <cstdlib>
+
 namespace basalt::models::qwen4exp::serve {
 
 namespace {
@@ -43,6 +45,134 @@ void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_
     for (size_t j = 0; j < k; ++j) allow[rank[j].second] = 1;
     const float scale = (float) (kSeedTokens / (double) tokens);
     for (size_t i = 0; i < hist.size(); ++i) usage[i] = usage[i] * kSeedKeep + (allow[i] ? scale * (float) hist[i] : 0.0f);
+}
+
+float warm_keep() {
+    static const float k = [] {
+        const char* v = std::getenv("BASALT_VOLTA_WARM_KEEP");
+        return v != nullptr ? (float) std::atof(v) : 1.0f;
+    }();
+    return k;
+}
+
+int64_t warm_burst_cap() {
+    static const int64_t n = [] {
+        const char* v = std::getenv("BASALT_VOLTA_WARM_BURST");
+        return v != nullptr ? std::max<int64_t>(0, std::atoll(v)) : (int64_t) 3000;
+    }();
+    return n;
+}
+
+const std::vector<int>& warm_burst_at() {
+    static const std::vector<int> at = [] {
+        std::vector<int> v;
+        const char* s = std::getenv("BASALT_VOLTA_WARM_AT");
+        for (const char* p = s; p != nullptr && *p != 0;) {
+            char* end = nullptr;
+            const long w = std::strtol(p, &end, 10);
+            if (end == p) break;
+            if (w > 0) v.push_back((int) w);
+            p = *end == ',' ? end + 1 : end;
+        }
+        std::sort(v.begin(), v.end());
+        return v;
+    }();
+    return at;
+}
+
+// At a round's start (nothing in flight): a burst falls due at its window count after the prompt, while that slot
+// decodes alone; another slot joining ends them.
+void Engine::warm_rounds() {
+    if (warm_at_.empty()) return;
+    if (slots_running_ > 1) { warm_at_.clear(); return; }
+    ++warm_win_;
+    if (warm_win_ < warm_at_.front()) return;
+    warm_at_.erase(warm_at_.begin());
+    std::string e;
+    if (!warm_burst(warm_rows_, e)) basalt::log::warn("basalt serve", "warm burst at window %d: %s", warm_win_, e.c_str());
+}
+
+int64_t warm_burst_min() {
+    static const int64_t n = [] {
+        const char* v = std::getenv("BASALT_VOLTA_WARM_MIN");
+        return v != nullptr ? std::max<int64_t>(0, std::atoll(v)) : (int64_t) 2048;
+    }();
+    return n;
+}
+
+// The swaps are the adaptive tier's own (the ranker's pairs over the seeded usage), made at once and synchronously
+// between the read and the first window: each victim must keep a RAM copy (the CPU computes it from there after), so
+// no expert loses its last home; a victim leaves the device table before its slot is overwritten, and an incoming
+// expert enters it only once every copy has landed.  Which experts sit in VRAM changes only where they are computed.
+bool Engine::warm_burst(int64_t rows, std::string& e, const std::vector<float>* rank_usage) {
+    const int64_t cap = warm_burst_cap();
+    if (cap <= 0 || rows < warm_burst_min() || drive.d.usage.empty() || host_res.empty() || o.reproducible || multi_gpu ||
+        !stages.empty() || peer.valid() || !xpeers.empty() || srcp != &src || loan_return_.state.active() ||
+        loan_return_.residency_pending)
+        return true;
+    ba_join();
+    apply_pending(true);
+    if (!xq_drain()) { e = "an adaptive refill failed"; return false; }
+    if (!pending.empty()) return true;
+    const auto t0 = Clock::now();
+    std::vector<Swap> swaps;
+    // the rounds' own ranking: across the layers where every slot takes any layer's expert, else within each layer
+    SwapRankInput input = rank_input();
+    if (rank_usage != nullptr && rank_usage->size() == drive.d.usage.size()) input.usage = *rank_usage;
+    if (xq_across) swap_ranker_.across(input, (size_t) cap, (size_t) cap, 0, swaps);
+    else swap_ranker_.by_layer(input, promote_load, (size_t) cap, 0, swaps);
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const uint64_t* soff = xcache.slot_offsets();
+    const bool complement = src.complement_ready();
+    struct Move { size_t in; int32_t slot; const uint8_t* blob; int64_t bytes; };
+    std::vector<Move> moves;
+    moves.reserve(swaps.size());
+    for (const Swap& s : swaps) {
+        const size_t in = (size_t) s.layer * (size_t) g.n_expert + (size_t) s.in;
+        const size_t out = (size_t) s.lout * (size_t) g.n_expert + (size_t) s.out;
+        const int32_t slot = host_res[out];
+        if (slot < 0 || slot >= xcache.slots() || host_res[in] >= 0) continue;
+        if (complement && (!src.has_resident(s.lout, s.out) || slot < src.quota_floor_slots())) continue;
+        const uint8_t* b = srcp->blob(s.layer, s.in);
+        const int64_t nb = (int64_t) lay.blob_size(s.layer, s.in);
+        if (b == nullptr || nb <= 0) continue;
+        if (soff != nullptr) {
+            const uint64_t room = (slot + 1 < xcache.full_slots() ? soff[slot + 1] : (uint64_t) xcache.full_bytes()) - soff[slot];
+            if ((uint64_t) nb > room) continue;
+        }
+        host_res[out] = basalt::core::kNotResident;
+        moves.push_back({in, slot, b, nb});
+    }
+    if (moves.empty()) return true;
+    res_upload();   // the victims leave the table before their slots are overwritten
+    const basalt::core::OnDevice on(0);
+    bool ok = cudaDeviceSynchronize() == cudaSuccess;
+    if (!ok) e = std::string("warm burst: ") + cudaGetErrorString(cudaGetLastError());
+    for (size_t k = 0; ok && k < moves.size(); ++k) ok = xcache.fill_slot_queued(moves[k].slot, moves[k].blob, e, moves[k].bytes);
+    if (ok) ok = xcache.sync_queued(e);
+    if (!ok) {   // the victims are computed from RAM; the slots hold nothing the table names
+        basalt::log::warn("basalt serve", "warm burst: %s", e.c_str());
+        return false;
+    }
+    uint64_t bytes = 0;
+    for (const Move& m : moves) {
+        host_res[m.in] = m.slot;
+        bytes += (uint64_t) m.bytes;
+    }
+    res_upload();
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    basalt::log::info("basalt serve", "warm burst: %zu experts (%.0f MiB) after a %lld-row prompt, window %d, in %.1f ms (%.1f GB/s)",
+                      moves.size(), (double) bytes / 1048576.0, (long long) rows, warm_win_, ms,
+                      ms > 0 ? (double) bytes / ms / 1e6 : 0.0);
+    return true;
+}
+
+float warm_weight() {
+    static const float w = [] {
+        const char* v = std::getenv("BASALT_VOLTA_WARM_W");
+        return v != nullptr ? (float) std::atof(v) : 64.0f;
+    }();
+    return w;
 }
 
 // The same with free places of the RAM copy instead of exchange buffers (see FileExpertSource::set_spares): each
