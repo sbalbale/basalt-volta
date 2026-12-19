@@ -1,3 +1,121 @@
+# basalt-volta: Basalt on the Tesla V100 (sm_70)
+
+This is a private fork of [Basalt](https://github.com/jesdga95/basalt) that runs Qwen4-35B-A3B on a single Tesla V100-SXM2
+16 GB (compute capability 7.0). Upstream Basalt only builds for Blackwell (sm_120/121). The goal is to replace
+Strata as the homelab's production engine, which means beating it on speed with no quality loss.
+It is not meant for upstream: Basalt's CONTRIBUTING rules out older-card main paths.
+
+Branch `volta`, based on upstream 72a7274. The upstream README follows below the line.
+
+## Host
+
+| Part | Detail |
+|---|---|
+| GPU | V100-SXM2 16 GB on a PCIe 3.0 x16 adapter (80 SMs, f16 HMMA only: no bf16/int8/fp4 MMA, `cp.async` or `ldmatrix`) |
+| CPU | i7-9700K, 6 cores given to the container, AVX2 only |
+| RAM | 54 GB container cap; DDR4-2666, 2 DIMMs per channel, ~35 GB/s measured read bandwidth |
+| Toolchain | Debian 13, GCC 14, CMake 3.31, Ninja, CUDA 12.8 (cuBLAS 12 loaded at run time), driver 580 |
+
+## Build
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70 -DBASALT_MODELS=qwen4exp
+cmake --build build -j2      # -j2: the container's 54 GB cap; the mmq objects alone take ~1.5 h
+```
+
+`CMAKE_CUDA_ARCHITECTURES=70` sets `BASALT_CUDA_CC=70` and `BASALT_VOLTA=1`, which turns off the FP4/FP8/TMA targets and
+selects the Volta kernels described below. Binaries land in `bin/`.
+
+## Serve
+
+```sh
+BASALT_PLE_GGUF=/opt/llama-qwen4/models/engram-BF16.gguf \
+bin/basalt serve models/Qwen4-35B-A3B-NVFP4.basalt --host 127.0.0.1 --port 8093 \
+  --kv int8 --max-running 3 --max-context 262144 --drafter mtp --vision dynamic --ple-io direct
+```
+
+- `BASALT_PLE_GGUF` swaps the pack's IQ4_NL n-gram (engram) table for the BF16 one that Strata uses, so both engines read
+  the same table.
+- `--ple-io direct` reads the ~10.7 GiB table from the SSD instead of locking it in RAM, which keeps the server under the
+  54 GB cap.
+- `--kv int8` is the chosen KV cache. NVFP4 KV saves VRAM but costs +0.004-0.008 KLD upstream, so it is not used.
+- Q6 (`Qwen4-35B-A3B-UD-Q6_K_XL.basalt`, built with `tools/convert/convert.py --compat-bf16`) runs at `--max-running 2`.
+
+## What changed for Volta
+
+Volta has f16 tensor cores (HMMA.884 via `mma.sync.m8n8k4`/`wmma`) and `dp4a`, and nothing newer. Every sm_80+/sm_120
+kernel on the qwen4exp path got a Volta variant:
+
+- **Arch gate and cuBLAS:** `cmake/target_arch.cmake` accepts CC 70; the run-time loader takes cuBLAS 12, and FP8/FP4
+  cublasLt calls go to f16 `cublasGemmEx`.
+- **Decode:** NVFP4 expert GEMV with an e2m1 LUT and E4M3 scales applied in f16 (`moe_tile` `volta_gate_up`/`volta_down`);
+  int8 dense rows on `dp4a`; FP8 hyper-connection rows dequantized to f16; Q6_K experts (`q6k_volta.cuh`); exact Q8_0
+  multi-matrix GEMV (`dense_tc_pair`).
+- **Prefill:** NVFP4 and Q6_K MMQ on `dp4a_volta` dots, then on HMMA; Q8_0 dense prefill GEMM on HMMA; the Q6 hyper-connection
+  up-mix on f16 HMMA; NVFP4-KV prompt attention on HMMA. The s8 `mma` used by the other MMQ types is emulated in
+  `volta_compat.cuh`.
+- **Attention and GDN:** `cp.async` becomes plain loads, `ldmatrix`/`mma` becomes `wmma` or HMMA.884.
+- **Expert placement:** warm burst after long prompts (`BASALT_VOLTA_WARM_BURST`), 1 KB CPU-pool prefetch, and an optional
+  PCIe expert tier (`BASALT_VOLTA_PCIE=1`, off by default).
+
+Numerics follow upstream Basalt. The one approved exception is f16 HMMA accumulation in the prefill hyper-connection,
+attention, BF16 GDN/router and expert GEMM kernels. It is allowed because GSM8K, the 230k needle and exact router top-k
+all pass with it on.
+
+Kernel switches, for A/B runs: `BASALT_Q8_DP4A=1`, `BASALT_VOLTA_PF_Q6_HMMA=0`, `BASALT_VOLTA_UPMIX_HMMA=0` fall back to
+the earlier kernels.
+
+## Results against Strata (same box, same model, 2x256k unless noted)
+
+Strata is production: UD-Q4_K_XL GGUF, MTP, BF16 engram, `--kv k8v4`.
+
+| tok/s | Strata | Basalt NVFP4, 2x256k | Basalt NVFP4, 3x256k | Basalt UD-Q6_K_XL, 2x256k |
+|---|---|---|---|---|
+| Decode (real prompts) | 103-111 | 124-129 | 124-126 | 95-101 |
+| 2 streams, total | 122-128 | 157-167 | 158-161 | 109-123 |
+| 3 streams, total | - | - | 197 | - |
+| Prefill, 17k prompt | 1,730 | 3,702-3,728 | 3,711 | 3,699-3,732 |
+| Prefill, 230k prompt | 1,802 | ~4,000 | ~4,000 | 3,285 |
+| Decode at 230k, first turn | 84 | 120-137 | 109 | 73-81 |
+| Decode at 230k, repeat turn | 84 | 117-155 | - | 100-112 |
+| Vision prompt (q9) | 10.4 s | 6.9 s | - | ~11 s |
+| GSM8K, first 100 | 97 | 99-100 | 100 | 98-100 |
+
+Quality, 2026-12-19 (`/opt/quality-bench`, results in `volta/results/quality-*`):
+
+| Bench | Strata | Basalt NVFP4, 3x256k | Basalt UD-Q6_K_XL |
+|---|---|---|---|
+| MMLU-Pro, 500 questions | 87.2% | 87.2% (agree on 468; 16 right only on each side) | pending |
+| RULER 32k / 128k / 230k | 95.8 / 100 / 100% | pending | pending |
+| Next-token probe accuracy, 2,048 positions | 14.7% | 12.5% | pending |
+| Next-token probe, target in top-20 | 63.3% | 60.0% | pending |
+
+The next-token probe puts raw text inside a chat turn, which makes it sensitive to uncertain positions (151 of the
+disagreements differ only by a leading space). A Basalt pack built from Strata's exact UD-Q4_K_XL GGUF is the control:
+it separates the NVFP4 quant from the port.
+
+## Tried and dropped
+
+| Idea | Result |
+|---|---|
+| Fused persistent hyper-connection read | 63.5 µs vs 31 µs per read; Q6 decode fell to 92-93 |
+| `mid_chain` | sm_90-only, about 1% |
+| DFlash 2 drafter | 18% slower than MTP on Q6 |
+| NVFP4 KV cache | small KLD cost; int8 kept |
+| `k8v4` KV | slower, no batch kernel |
+| PCIe expert tier on by default | 2-6% slower warm; 230k gain unproven; next-layer prefetch negative |
+| Huge pages for the CPU pool | no measurable gain |
+| Faster RAM | the CPU pool is 8-10% of a decode window, so at most 1-3% end to end |
+
+## Repo layout added by the fork
+
+- `docs/volta-research.md`, `docs/volta-smoke.md`, `docs/volta-decode-plan.txt`, `docs/volta-compat-results.txt`: research
+  notes, the first smoke test, the decode port plan and early parity results.
+- `volta/tools/`: smoke, accuracy (`acc8091.py`, `acc8093.py`), profiling and memory-guard scripts.
+- `volta/results/`: benchmark and quality logs.
+
+---
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash** and **Mistral 5 Nano**. It runs
