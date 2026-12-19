@@ -512,6 +512,209 @@ __global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T)
     rec_block<MAXT, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
 }
 
+#ifdef BASALT_VOLTA
+// basalt-volta: rec_split_kernel for a chain window (no tree_parent) of up to four tokens, every value and every write
+// bit-identical to it.  Below sm_90 nothing launches programmatically (pdl.hpp), so the kernels before this one are
+// complete when it starts: every load goes out at entry, the state last (a barrier keeps ptxas from hoisting it ahead
+// of the loads the work before the recurrence waits on); the conv + L2 norm of the q/k/v channels (L2-hot) runs while
+// the state and the gate rows arrive, then alpha / beta (warp rg takes token rg, as rec_block's split form).  In the
+// recurrence each thread's chain of token t's output and of token t + 1's kv dot run side by side over the state it
+// just updated (each the same fmaf chain as rec_block's), so a token takes one barrier instead of two (the reductions
+// alternate between two buffers).
+template<int NJ>
+__device__ __forceinline__ void ab_pair_regs(const uint4 (&w_sm)[2][32 * NJ], const float4 (&xa_)[NJ], const float4 (&xb_)[NJ],
+                                             int lane, float dt, float sa, float& alpha, float& beta) {
+    float u = 0.0f, v = 0.0f;   // ab_pair's sums, term for term
+#pragma unroll
+    for (int q = 0; q < NJ; ++q) {
+        const int j = lane + 32 * q;
+        const float4 xa = xa_[q], xb = xb_[q];
+        const uint4 w = w_sm[0][j], z = w_sm[1][j];
+        u = fmaf(__uint_as_float(w.x << 16), xa.x, u); u = fmaf(__uint_as_float(w.x & 0xffff0000u), xa.y, u);
+        u = fmaf(__uint_as_float(w.y << 16), xa.z, u); u = fmaf(__uint_as_float(w.y & 0xffff0000u), xa.w, u);
+        u = fmaf(__uint_as_float(w.z << 16), xb.x, u); u = fmaf(__uint_as_float(w.z & 0xffff0000u), xb.y, u);
+        u = fmaf(__uint_as_float(w.w << 16), xb.z, u); u = fmaf(__uint_as_float(w.w & 0xffff0000u), xb.w, u);
+        v = fmaf(__uint_as_float(z.x << 16), xa.x, v); v = fmaf(__uint_as_float(z.x & 0xffff0000u), xa.y, v);
+        v = fmaf(__uint_as_float(z.y << 16), xa.z, v); v = fmaf(__uint_as_float(z.y & 0xffff0000u), xa.w, v);
+        v = fmaf(__uint_as_float(z.z << 16), xb.x, v); v = fmaf(__uint_as_float(z.z & 0xffff0000u), xb.y, v);
+        v = fmaf(__uint_as_float(z.w << 16), xb.z, v); v = fmaf(__uint_as_float(z.w & 0xffff0000u), xb.w, v);
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        u += __shfl_xor_sync(0xffffffffu, u, o);
+        v += __shfl_xor_sync(0xffffffffu, v, o);
+    }
+    beta = 1.0f / (1.0f + __expf(-v));
+    const float g = u + dt;
+    const float sp = g > 20.0f ? g : log1pf(__expf(g));
+    alpha = sp * sa;
+}
+
+template<int NJ>
+struct VoltaRecSmem : RecSmem<NJ, 8, true> {
+    float red_kv2[RG][32], red_o2[RG][32];   // the second buffers of the recurrence's reductions
+};
+
+template<int MAXT, int NJ>
+__global__ void __launch_bounds__(S) volta_rec_split_kernel(const DecRecArgs a, int T) {
+    static_assert(MAXT <= RG && MAXT < 8, "a token a warp; a row past the window in shared memory");
+    __shared__ VoltaRecSmem<NJ> sm;
+    const int head = blockIdx.x / 4, rank = blockIdx.x % 4;
+    const int rg = threadIdx.x / 32, lane = threadIdx.x % 32, tid = threadIdx.x;
+    stamp(a, 0);
+    const int col = rank * 32 + lane;
+    const HeadMap hm = head_map(a, head);
+    const int qh = hm.qh, gh = hm.gh;
+    const int qk = S * a.h_k;
+    const int value_dim = S * hm.nvl;   // the card's output stride
+    const int C = a.C, CL = hm.cl;
+    const float* hist = a.state + (size_t) S * a.h_v * S;
+    const int cq = qh * S + tid, ck = qk + qh * S + tid, cv = 2 * qk + gh * S + col;
+    const int lcq = hm.lq * S + tid, lck = hm.nkl * S + hm.lq * S + tid, lcv = 2 * hm.nkl * S + head * S + col;
+    // ---- every load at entry: the window's channels, the conv constants, alpha / beta's activations and rows
+    float xq[MAXT], xk[MAXT], xv[MAXT];
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) {
+        xq[t] = t < T ? a.qkv[(size_t) t * CL + lcq] : 0.0f;
+        xk[t] = t < T ? a.qkv[(size_t) t * CL + lck] : 0.0f;
+        xv[t] = t < T && rg == 1 ? a.qkv[(size_t) t * CL + lcv] : 0.0f;
+    }
+    float wq[4], wk[4], wv[4], hq[3], hk[3], hv[3];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) { wq[j] = a.conv_w[cq * 4 + j]; wk[j] = a.conv_w[ck * 4 + j]; wv[j] = a.conv_w[cv * 4 + j]; }
+#pragma unroll
+    for (int j = 0; j < 3; ++j) { hq[j] = hist[cq * 3 + j]; hk[j] = hist[ck * 3 + j]; hv[j] = hist[cv * 3 + j]; }
+    float4 xa[NJ], xb[NJ];   // warp rg's token (an idle warp reads token 0's, unused)
+    {
+        const float4* xt = reinterpret_cast<const float4*>(a.x + (size_t) (rg < T ? rg : 0) * a.n_embd);
+#pragma unroll
+        for (int q = 0; q < NJ; ++q) {
+            const int j = lane + 32 * q;
+            xa[q] = xt[2 * j];
+            xb[q] = xt[2 * j + 1];
+        }
+    }
+    constexpr int WL = 2 * 32 * NJ / S;   // the alpha / beta rows: uint4s a thread
+    static_assert(WL * S == 2 * 32 * NJ, "the gate rows split evenly");
+    uint4 wl[WL];
+#pragma unroll
+    for (int u = 0; u < WL; ++u) {
+        const int i = tid + u * S, r = i / (32 * NJ), k = i % (32 * NJ);
+        wl[u] = reinterpret_cast<const uint4*>((r ? a.w_beta : a.w_alpha) + (size_t) gh * a.n_embd)[k];
+    }
+    const float dt = a.dt[gh], sa = a.ssm_a[gh];
+    __syncthreads();   // ptxas keeps the loads on their side of a barrier: the state's go out last
+    float s[RPG];
+    const float* base = a.state + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
+    const size_t row_stride = (size_t) a.h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    stamp(a, 1);
+    if (a.early_trigger) pdl_launch_dependents();
+    pdl_wait();
+    if (a.qkv_out != nullptr) {   // the raw channels at the full layout, for the commit
+        const bool own_qk = rank == 0 && head < hm.nkl;
+#pragma unroll
+        for (int t = 0; t < MAXT; ++t) {
+            if (t >= T) break;
+            if (own_qk) { a.qkv_out[(size_t) t * C + cq] = xq[t]; a.qkv_out[(size_t) t * C + ck] = xk[t]; }
+            if (rg == 1) a.qkv_out[(size_t) t * C + cv] = xv[t];
+        }
+    }
+    // ---- conv + SiLU of the head's q and k channels (L2-normalized) and of the block's v columns: rec_block's
+    float yq[MAXT], yk[MAXT];
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) {
+        if (t >= T) break;
+        yq[t] = conv_silu<MAXT>(hq, wq, xq, t);
+        yk[t] = conv_silu<MAXT>(hk, wk, xk, t);
+        float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
+        for (int o = 16; o > 0; o >>= 1) {
+            sq += __shfl_xor_sync(0xffffffffu, sq, o);
+            sk += __shfl_xor_sync(0xffffffffu, sk, o);
+        }
+        if (lane == 0) { sm.part[0][t][rg] = sq; sm.part[1][t][rg] = sk; }
+        if (rg == 1) {
+            const float yv = conv_silu<MAXT>(hv, wv, xv, t);
+            sm.v[t][lane] = yv;
+            a.h[(size_t) t * C + cv] = yv;
+        }
+    }
+#pragma unroll
+    for (int u = 0; u < WL; ++u) {   // the gate rows, for alpha / beta
+        const int i = tid + u * S, r = i / (32 * NJ), k = i % (32 * NJ);
+        sm.wab[r][k] = wl[u];
+    }
+    __syncthreads();
+    stamp(a, 2);
+    const bool write_qk = rank == 0 && head < hm.nkl;
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) {
+        if (t >= T) break;
+        const float ssq = sm.part[0][t][0] + sm.part[0][t][1] + sm.part[0][t][2] + sm.part[0][t][3];
+        const float ssk = sm.part[1][t][0] + sm.part[1][t][1] + sm.part[1][t][2] + sm.part[1][t][3];
+        yq[t] *= rsqrtf(ssq + a.eps);
+        yk[t] *= rsqrtf(ssk + a.eps);
+        sm.qn[t][tid] = yq[t];
+        sm.kn[t][tid] = yk[t];
+        if (write_qk) {
+            a.h[(size_t) t * C + cq] = yq[t];
+            a.h[(size_t) t * C + ck] = yk[t];
+        }
+    }
+    if (rg < T) {
+        float al, be;
+        ab_pair_regs<NJ>(sm.wab, xa, xb, lane, dt, sa, al, be);
+        if (lane == 0) { sm.g[rg] = al; sm.b[rg] = be; }
+    }
+    __syncthreads();
+    stamp(a, 3);
+    if (tid < T) {   // the gates, for the commit
+        if (rank == 0) a.gate[(size_t) tid * a.h_v + gh] = sm.g[tid];
+        if (rank == 1) a.beta[(size_t) tid * a.h_v + gh] = sm.b[tid];
+    }
+    stamp(a, 4);
+    // ---- the recurrence: rec_block's sums.  kv of token 0 first; then each token's output chain beside the next one's kv
+    {
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sm.kn[0][rg * RPG + r], kv);
+        sm.red_kv[rg][lane] = kv;
+    }
+    __syncthreads();
+    stamp(a, 5);
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) {
+        if (t >= T) break;
+        float (&rkv)[RG][32] = (t & 1) ? sm.red_kv2 : sm.red_kv;
+        float (&rkn)[RG][32] = (t & 1) ? sm.red_kv : sm.red_kv2;
+        float (&ro)[RG][32] = (t & 1) ? sm.red_o2 : sm.red_o;
+        const float g = __expf(sm.g[t]);
+        const float kv_col = rkv[0][lane] + rkv[1][lane] + rkv[2][lane] + rkv[3][lane];
+        const float delta = (sm.v[t][lane] - g * kv_col) * sm.b[t];
+        float o = 0.0f, kv = 0.0f;   // kv: token t + 1's (row T is unused shared memory when t + 1 = T: never read)
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fmaf(g, s[r], sm.kn[t][rg * RPG + r] * delta);
+            o = fmaf(s[r], sm.qn[t][rg * RPG + r], o);
+            kv = fmaf(s[r], sm.kn[t + 1][rg * RPG + r], kv);
+        }
+        ro[rg][lane] = o;
+        rkn[rg][lane] = kv;
+        __syncthreads();
+        if (rg == 0) {
+            const float oc = (ro[0][lane] + ro[1][lane] + ro[2][lane] + ro[3][lane]) * rsqrtf((float) S);
+            a.o[(size_t) t * value_dim + head * S + col] = oc;
+        }
+    }
+    stamp(a, 6);
+    if (a.single_in_place && T == 1) {   // this block's slice of the state after the row, where it was read
+        float* sb = const_cast<float*>(a.state) + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) sb[r * row_stride] = s[r];
+    }
+}
+#endif  // BASALT_VOLTA
+
 // A segment's arguments: its state, its window rows and, with `dst`, its own sequence's rows
 __device__ __forceinline__ DecRecArgs seg_args(const DecRecArgs& a0, const SegRow& r, size_t state_off, const SegDst* dst,
                                                size_t off_c, size_t off_hv) {
@@ -985,6 +1188,13 @@ void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
+#ifdef BASALT_VOLTA
+    if (n_tok <= 4 && a.tree_parent == nullptr && a.n_embd != 5120) {   // basalt-volta: a chain of up to four rows (volta_rec_split_kernel), the same bits
+        const bool two = n_tok <= 2;
+        if (a.n_embd == 2048) launch_pdl(two ? volta_rec_split_kernel<2, 8> : volta_rec_split_kernel<4, 8>, grid, block, 0, s, a, n_tok);
+        else launch_pdl(two ? volta_rec_split_kernel<2, 10> : volta_rec_split_kernel<4, 10>, grid, block, 0, s, a, n_tok);
+    } else
+#endif
     by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_split: %s", cudaGetErrorString(e)); std::exit(1); }

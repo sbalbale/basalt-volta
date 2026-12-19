@@ -403,6 +403,69 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
     }
 }
 
+#ifdef BASALT_VOLTA
+// basalt-volta: bf16_f32_mmvf_pair_kernel at n_in = 2048 and a window of at most four tokens, with every weight and
+// activation load of a thread issued before the first product (the loop's four steps unrolled), R rows a block chosen
+// for the occupancy of a V100.  Each (row, token) keeps bf16_f32_mmvf_pair_kernel's order exactly: thread t's fmaf
+// chain over pairs t, t + 256, t + 512, t + 768 (a then b), the warp's xor tree, then the eight warps' sums as that
+// kernel's second tree over a warp whose lanes 8 .. 31 hold zero (each sum + 0, then lanes 4 apart, 2, 1), so every output
+// is bit-identical to its launch.
+template <int NT, int R>
+__global__ void __launch_bounds__(256) volta_mmvf_pair_k2048_kernel(const float* __restrict__ x, int64_t ldx,
+                                                                    const uint16_t* __restrict__ w0, float* __restrict__ y0,
+                                                                    int64_t ldy0, int n0, const uint16_t* __restrict__ w1,
+                                                                    float* __restrict__ y1, int64_t ldy1, int n1, int n_tok) {
+    constexpr int BS = 256, J = 1024 / BS, P = R * NT;
+    static_assert(P <= 32 && (P & (P - 1)) == 0, "the items of a block reduce as one warp's scatter");
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int r0 = blockIdx.x * R, n_out = n0 + n1;
+    uint32_t wd[R][J];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int g = min(r0 + r, n_out - 1);
+        const uint32_t* wr = reinterpret_cast<const uint32_t*>(g < n0 ? w0 + (size_t) g * 2048 : w1 + (size_t) (g - n0) * 2048);
+#pragma unroll
+        for (int j = 0; j < J; ++j) wd[r][j] = __ldg(wr + t + j * BS);
+    }
+    pdl_wait();
+    float2 in[NT][J];
+#pragma unroll
+    for (int k = 0; k < NT; ++k)
+#pragma unroll
+        for (int j = 0; j < J; ++j)
+            in[k][j] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[t + j * BS] : make_float2(0.f, 0.f);
+    float acc[P];
+#pragma unroll
+    for (int i = 0; i < P; ++i) acc[i] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < J; ++j)
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float a = f32_from_bf16((uint16_t) wd[r][j]), b = f32_from_bf16((uint16_t) (wd[r][j] >> 16));
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                acc[r * NT + k] = __fmaf_rn(a, in[k][j].x, acc[r * NT + k]);
+                acc[r * NT + k] = __fmaf_rn(b, in[k][j].y, acc[r * NT + k]);
+            }
+        }
+    const float sum = mmvf_warp_scatter<P>(acc);   // lane l: item l & (P - 1)
+    __shared__ float part[P][BS / 32];
+    if (lane < P) part[lane][warp] = sum;
+    __syncthreads();
+    if (t < P) {
+        float q[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) q[i] = part[t][i] + 0.0f;
+        const float e = ((q[0] + q[4]) + (q[2] + q[6])) + ((q[1] + q[5]) + (q[3] + q[7]));
+        const int r = t / NT, k = t % NT, g = r0 + r;
+        if (g < n_out && k < n_tok) {
+            if (g < n0) y0[(size_t) k * ldy0 + g] = e;
+            else y1[(size_t) k * ldy1 + (g - n0)] = e;
+        }
+    }
+}
+#endif  // BASALT_VOLTA
+
 int sm_count() {
     static int sms[64] = {};
     int dev = 0;
@@ -517,6 +580,23 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_pair: even n_in/ldx, aligned pointers, rows in both");
     const cudaStream_t st = (cudaStream_t) stream;
     const int n_out = (int) (n0 + n1);
+#ifdef BASALT_VOLTA
+    // basalt-volta: a window of up to four tokens at n_in = 2048 (the router and the QSA indexer): every load in flight
+    // at once, the same bits
+    if (n_in == 2048 && n_tok <= 4) {
+        const int vr = n_out <= 512 ? 2 : 1;   // the router (257 rows): 129 blocks; the indexer (640): a row a block
+        const dim3 vg((unsigned) ((n_out + vr - 1) / vr));
+        const int n0i = (int) n0, n1i = (int) n1;
+#define VMMVF(NT, R) launch_pdl(volta_mmvf_pair_k2048_kernel<NT, R>, vg, dim3(256), 0, st, x, ldx, w0, y0, ldy0, n0i, w1, y1, ldy1, n1i, n_tok)
+        if (n_tok == 1) { if (vr == 1) VMMVF(1, 1); else VMMVF(1, 2); }
+        else if (n_tok == 2) { if (vr == 1) VMMVF(2, 1); else VMMVF(2, 2); }
+        else { if (vr == 1) VMMVF(4, 1); else VMMVF(4, 2); }
+#undef VMMVF
+        const cudaError_t rv = cudaGetLastError();
+        if (rv != cudaSuccess) throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_pair launch: ") + cudaGetErrorString(rv));
+        return;
+    }
+#endif
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
     if (tiles >= 2 && n_in == 2048 && mmvf_block_size(n_in) == 256) {
         const int64_t wave = 2 * (int64_t) sm_count();
