@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "context.hpp"
@@ -55,7 +56,12 @@ int vision(Context& context) {
             pio.keepalive_window_s = 60.0;
             if (pio.mode != basalt::kernels::PleIo::Direct) pio.keepalive_ms = 0;
         }
-        if (!ple_table.open(o.model, err, pio)) {
+        // basalt-volta: BASALT_PLE_GGUF names a GGUF holding the same n-gram table (per_layer_token_embd.weight, same
+        // rows and hash) in another row format, e.g. the BF16 table Strata serves; otherwise the pack's own table
+        const char* ple_env = std::getenv("BASALT_PLE_GGUF");
+        const std::string ple_path = ple_env != nullptr && *ple_env != 0 ? std::string(ple_env) : o.model;
+        if (ple_path != o.model) basalt::log::warn("basalt generate", "n-gram table from %s (BASALT_PLE_GGUF)", ple_path.c_str());
+        if (!ple_table.open(ple_path, err, pio)) {
             return fatal_start_error(err);
         }
         // a token's sixteen rows are one hidden-wide vector: the table's row width is the model's (n_embd / 16)
@@ -69,7 +75,7 @@ int vision(Context& context) {
             // --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk can take
             // longer than the stall watchdog's limit for one prompt chunk's rows.  Recommended, not forced.
             std::string dev;
-            if (basalt::platform::disk_rotational(o.model, dev) == 1)
+            if (basalt::platform::disk_rotational(ple_path, dev) == 1)
                 basalt::log::warn("basalt generate", "the n-gram table (%s) is on a rotational disk (%s): "
                                      "--ple-io direct reads it at random and can stall a prompt for minutes. "
                                      "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
