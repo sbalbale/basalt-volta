@@ -571,6 +571,182 @@ void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_ro
     std::memcpy(out, &m, sizeof m);
 }
 
+
+#ifdef BASALT_VOLTA
+// basalt-volta: no TMA / mbarrier / cp.async / ldmatrix / int8 mma on sm_70. A dp4a tile kernel with the TMA kernels'
+// arithmetic: each 32-value block's exact int32 dot product (dp4a, any order), widened exactly to fp32, then
+// acc = fmaf(sum, a_scale * w_scale, acc) block by block in K order from acc = 0, and the same epilogue roundings, so the
+// stored bits are the TMA kernels'. A CTA: 64 tokens x 64 rows, 256 threads of 4 x 4 outputs, K in 128-byte stages
+// through two padded shared buffers (16-byte loads, 144-byte rows: a quarter-warp's 8 rows on distinct banks), the next
+// stage's global loads held in registers over the current stage's products.
+constexpr int VBT = 64, VBR = 64, VNT = 256, VLD = BK + 16, VG = 8;
+
+struct VArgs {
+    const int8_t* w[MAX_SEG];
+    Seg seg[MAX_SEG];
+    const int8_t* a;
+    const float* a_scale;
+    int64_t K;
+    int nseg, ntok, tok_tiles, total_tiles, k_blocks, a_sc_ld, epi;
+};
+
+// |c| <= 32 * 128 * 128 < 2^22: the int32 as fp32 exactly, on the FP32 / INT pipes instead of I2F
+__device__ __forceinline__ float v_i2f(int c) { return __int_as_float(c + 0x4B400000) - 12582912.0f; }
+
+__global__ void __launch_bounds__(VNT, 2) volta_q8_gemm_kernel(const __grid_constant__ VArgs p) {
+    __shared__ __align__(16) unsigned char sa[2][VBT * VLD];
+    __shared__ __align__(16) unsigned char sw_[2][VBR * VLD];
+    __shared__ float ssa[2][4][VBT];
+    __shared__ float ssw[2][4][VBR];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+
+    // the raster of the TMA kernels: VG row tiles a group, every token tile of the group before the next group
+    const int gsz = VG * p.tok_tiles;
+    const int grp = (int) blockIdx.x / gsz;
+    const int rem = (int) blockIdx.x - grp * gsz;
+    const int rg = (grp + 1) * VG <= p.total_tiles ? VG : (p.total_tiles - grp * VG);
+    const int rt = grp * VG + rem % rg;
+    const int tt = rem / rg;
+    int si = 0;
+    for (int i = 1; i < p.nseg; ++i) if (rt >= p.seg[i].tile0) si = i;
+    const Seg sg = p.seg[si];
+    const int8_t* W = p.w[si];
+    const int row0 = (rt - sg.tile0) * VBR, tok0 = tt * VBT;
+    const int64_t K = p.K;
+    const int k_tiles = (int) ((K + BK - 1) / BK);
+
+    // a thread's loads a stage: two 16-byte chunks of tokens, two of weight rows, one token scale, one weight scale
+    const int lr = tid >> 3, lc = (tid & 7) * 16;   // rows lr and lr + 32, bytes lc..lc+15 of the stage
+    const int skb = tid >> 6, sx = tid & 63;        // scale block skb of the stage, token / row sx
+    const bool tok_ok0 = tok0 + lr < p.ntok, tok_ok1 = tok0 + lr + 32 < p.ntok;
+    const bool row_ok0 = row0 + lr < sg.rows, row_ok1 = row0 + lr + 32 < sg.rows;
+    const int8_t* a0p = p.a + (int64_t) (tok0 + lr) * K + lc;
+    const int8_t* a1p = a0p + 32 * K;
+    const int8_t* w0p = W + (int64_t) (row0 + lr) * K + lc;
+    const int8_t* w1p = w0p + 32 * K;
+    uint4 ra0, ra1, rw0, rw1;
+    float rsa, rsw;
+    const auto fetch = [&](int kt) {
+        const int64_t k0 = (int64_t) kt * BK;
+        const bool kin = k0 + lc < K;
+        const uint4 z = make_uint4(0, 0, 0, 0);
+        ra0 = kin && tok_ok0 ? __ldg(reinterpret_cast<const uint4*>(a0p + k0)) : z;
+        ra1 = kin && tok_ok1 ? __ldg(reinterpret_cast<const uint4*>(a1p + k0)) : z;
+        rw0 = kin && row_ok0 ? __ldg(reinterpret_cast<const uint4*>(w0p + k0)) : z;
+        rw1 = kin && row_ok1 ? __ldg(reinterpret_cast<const uint4*>(w1p + k0)) : z;
+        const int kb = kt * 4 + skb;
+        rsa = 0.0f;
+        rsw = 0.0f;
+        if (kb < p.k_blocks) {
+            rsa = __ldg(p.a_scale + (int64_t) kb * p.a_sc_ld + tok0 + sx);   // the plane is padded to 128 tokens
+            rsw = __half2float(__ldg(sg.w_scale + (int64_t) kb * sg.w_sc_ld + row0 + sx));   // padded to 128 rows (zero)
+        }
+    };
+    const auto put = [&](int b) {
+        *reinterpret_cast<uint4*>(&sa[b][lr * VLD + lc]) = ra0;
+        *reinterpret_cast<uint4*>(&sa[b][(lr + 32) * VLD + lc]) = ra1;
+        *reinterpret_cast<uint4*>(&sw_[b][lr * VLD + lc]) = rw0;
+        *reinterpret_cast<uint4*>(&sw_[b][(lr + 32) * VLD + lc]) = rw1;
+        ssa[b][skb][sx] = rsa;
+        ssw[b][skb][sx] = rsw;
+    };
+
+    float acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+
+    fetch(0);
+    put(0);
+    __syncthreads();
+    for (int kt = 0; kt < k_tiles; ++kt) {
+        const int b = kt & 1;
+        if (kt + 1 < k_tiles) fetch(kt + 1);
+        const int nkb = min(4, p.k_blocks - kt * 4);
+#pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {
+            if (kb >= nkb) break;
+            int c[4][4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) c[i][j] = 0;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                uint4 av[4], bv[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) av[i] = *reinterpret_cast<const uint4*>(&sa[b][(ty + 16 * i) * VLD + kb * 32 + h * 16]);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) bv[j] = *reinterpret_cast<const uint4*>(&sw_[b][(tx + 16 * j) * VLD + kb * 32 + h * 16]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        c[i][j] = __dp4a((int) av[i].x, (int) bv[j].x, c[i][j]);
+                        c[i][j] = __dp4a((int) av[i].y, (int) bv[j].y, c[i][j]);
+                        c[i][j] = __dp4a((int) av[i].z, (int) bv[j].z, c[i][j]);
+                        c[i][j] = __dp4a((int) av[i].w, (int) bv[j].w, c[i][j]);
+                    }
+            }
+            float da[4], dw[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) da[i] = ssa[b][kb][ty + 16 * i];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) dw[j] = ssw[b][kb][tx + 16 * j];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(v_i2f(c[i][j]), __fmul_rn(da[i], dw[j]), acc[i][j]);
+        }
+        if (kt + 1 < k_tiles) put(b ^ 1);
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int tk = tok0 + ty + 16 * i;
+        if (tk >= p.ntok) continue;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = row0 + tx + 16 * j;
+            if (r >= sg.rows) continue;
+            if (p.epi == (int) Epilogue::StoreBF16) {
+                reinterpret_cast<__nv_bfloat16*>(sg.dst)[(int64_t) tk * sg.ld + r] = __float2bfloat16_rn(acc[i][j]);
+            } else {
+                float* o = sg.dst + (int64_t) tk * sg.ld + r;
+                *o = p.epi == (int) Epilogue::Add ? __fadd_rn(*o, acc[i][j]) : acc[i][j];
+            }
+        }
+    }
+}
+
+void volta_q8_gemm(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi,
+                   cudaStream_t st) {
+    VArgs p{};
+    int tiles = 0;
+    for (int i = 0; i < nseg; ++i) {
+        const Segment& s = seg[i];
+        p.w[i] = s.w;
+        p.seg[i] = {reinterpret_cast<const __half*>(s.w_scales_t), s.dst, s.ld_dst, (int) s.rows,
+                    (int) scale_plane_ld(s.rows), tiles};
+        tiles += (int) ((s.rows + VBR - 1) / VBR);
+    }
+    p.a = static_cast<const int8_t*>(act);
+    p.a_scale = reinterpret_cast<const float*>(static_cast<const uint8_t*>(act) + scale_off(rows, w_cols));
+    p.K = w_cols;
+    p.nseg = nseg;
+    p.ntok = (int) rows;
+    p.tok_tiles = (int) ((rows + VBT - 1) / VBT);
+    p.total_tiles = tiles;
+    p.k_blocks = (int) (w_cols >> 5);
+    p.a_sc_ld = (int) act_scale_ld(rows);
+    p.epi = (int) epi;
+    volta_q8_gemm_kernel<<<(unsigned) (p.tok_tiles * p.total_tiles), VNT, 0, st>>>(p);
+    ck("volta gemm");
+}
+#endif
+
 }  // namespace
 
 size_t act_bytes(int64_t rows, int64_t cols) {
@@ -680,6 +856,9 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         }
         tiles_128 += (int) ((s.rows + 127) / 128);
     }
+#ifdef BASALT_VOLTA
+    return volta_q8_gemm(seg, nseg, w_cols, act, rows, epi, (cudaStream_t) stream);
+#endif
     const int tok_128 = (int) ((rows + 127) / 128);
     const bool use_128 = (rows >= 1024 && tiles_128 >= 32 && tok_128 * tiles_128 >= 800);
     const int bt = use_128 ? 128 : 64;
