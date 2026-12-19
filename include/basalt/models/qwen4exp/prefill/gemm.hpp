@@ -122,6 +122,11 @@ public:
     int64_t scratch_elems() const { return scratch_elems_; }
     void* stream() const { return stream_; }
 
+#ifdef BASALT_VOLTA
+    /// basalt-volta: k > 0 marks the next BF16 products as a router choosing k (bf16_multi: its segment 0): tokens near a
+    /// top-k tie get their logits recomputed with the previous path's arithmetic, so no token's top-k set changes.  0 ends.
+    void topk_guard(int k) { topk_guard_ = k; }
+#endif
 private:
     /// Y = op(W)^T . X in cuBLAS's column-major view, W and X of `type` (CUDA_R_16BF or CUDA_R_16F).
     void product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
@@ -148,6 +153,9 @@ private:
     void* workspace_ = nullptr;
     bool external_ = false;
     int device_ = -1;
+#ifdef BASALT_VOLTA
+    int topk_guard_ = 0;
+#endif
 };
 
 
