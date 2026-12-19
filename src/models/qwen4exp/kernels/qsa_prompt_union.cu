@@ -138,6 +138,7 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
 #include "qsa_prompt_union_nvfp4.cuh"
 #ifdef BASALT_VOLTA   // basalt-volta: union_attn_kernel on native m8n8k4
 #include "qsa_prompt_union_hmma.cuh"
+#include "qsa_prompt_union_nvfp4_hmma.cuh"
 #endif   // basalt-volta
 
 namespace basalt::kernels {
@@ -270,6 +271,16 @@ template <bool GATE, bool BF>
 bool launch_split_d_nvfp4(const void* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                           int64_t cap, int64_t n_q, const QsaShapes& s, float* attn, const void* qf, uint16_t* o16,
                           RowQ rq, cudaStream_t st) {
+#ifdef BASALT_VOLTA   // basalt-volta: the native m8n8k4 kernel unless BASALT_VOLTA_UNION_EMU=1 (the emulated sm_80 one)
+    static const bool emu = [] { const char* e = std::getenv("BASALT_VOLTA_UNION_EMU"); return e && std::atoi(e) != 0; }();
+    if (!emu) {
+        static_assert(sizeof(SplitNv4HmmaSmem) <= 48 * 1024, "no shared-memory opt-in");
+        split_d_nvfp4_hmma_kernel<GATE, BF><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256,
+                                              sizeof(SplitNv4HmmaSmem), st>>>(
+            q, pools, ids, steps, (int) cap, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
+        return true;
+    }
+#endif   // basalt-volta
     if (!split_d_nvfp4_ready<GATE, BF>()) return false;
     const int bytes = (int) sizeof(SplitNv4Smem);
     split_d_nvfp4_kernel<GATE, BF><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256, bytes, st>>>(
