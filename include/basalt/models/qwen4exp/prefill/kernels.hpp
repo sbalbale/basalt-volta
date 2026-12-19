@@ -73,6 +73,14 @@ void gr_mix_r(const uint16_t* R, const float* rs, const float* w_norm, const flo
 bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, const float* rs, const float* w_norm,
                float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h = nullptr,
                uint16_t* mixed16_lo = nullptr);
+#ifdef BASALT_VOLTA
+/// basalt-volta: gr_up_mix over BF16 rows on the f16 tensor cores (each row scaled by a power of two to exact FP16
+/// codes, f32 HMMA sums; a launch with a row that has no exact codes runs gr_up_mix's kernel).  work: a device buffer
+/// (2 T LR + 2 D LR bytes and the scales).  false: the 2048-wide shape only, or a buffer too small / misaligned.
+bool gr_up_mix_h(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, const float* rs, const float* w_norm,
+                 float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, void* work,
+                 size_t work_bytes);
+#endif
 /// Loads the prompt path's kernel files now, at startup (each file's first launch loads it, milliseconds of host time
 /// that would otherwise stall the first prompt).
 void warm_prompt_kernels();

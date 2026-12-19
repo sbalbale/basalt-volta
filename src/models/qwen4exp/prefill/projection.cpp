@@ -5,7 +5,9 @@
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
+#include <cstdlib>
 #include <string>
+#include <type_traits>
 
 namespace basalt::prefill {
 using namespace detail;
@@ -17,6 +19,15 @@ template <class RT>
 void up_mix(Gemm& gm, const uint16_t* w_up, const uint16_t* lo16, float* gated, const RT* R, const float* rs,
             const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
     const uint16_t* w = T >= kUpMixMinT ? gm.bf16_rows(w_up, D, LR) : nullptr;
+#ifdef BASALT_VOLTA
+    // basalt-volta: the f16 tensor-core form over BF16 rows R (gr_up_mix_h), its codes in the int8 plane (free here:
+    // the plane's next reader rounds its own activations into it); BASALT_VOLTA_UPMIX_HMMA=0 keeps gr_up_mix
+    static const bool uh = [] { const char* e = std::getenv("BASALT_VOLTA_UPMIX_HMMA"); return !(e && e[0] == '0'); }();
+    if constexpr (std::is_same_v<RT, uint16_t>)
+        if (uh && w != nullptr &&
+            gr_up_mix_h(lo16, w, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, gm.i8_plane(), gm.i8_plane_bytes()))
+            return;
+#endif
     if (w != nullptr && gr_up_mix(lo16, w, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h)) return;
     gm.bf16_w(lo16, w_up, gated, T, D, LR);
     gr_mix_r(R, rs, w_norm, gated, mixed, mixed16, T, stream, mixed_h);

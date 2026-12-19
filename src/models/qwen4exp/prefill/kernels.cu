@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include "basalt/log.hpp"
 #include "basalt/prefill/i8_rows.cuh"
 #include "basalt/kernels/gdn_prompt.hpp"
@@ -167,6 +168,12 @@ bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, co
         default: return prefill_flash::gr_up_mix(lo16, w_up, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
     }
 }
+#ifdef BASALT_VOLTA
+bool gr_up_mix_h(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, void* work, size_t work_bytes) {
+    if (shape_index() != kA3bShape) return false;
+    return prefill_a3b::gr_up_mix_h(lo16, w_up, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, work, work_bytes);
+}
+#endif
 namespace {
 __global__ void h_to_f_kernel(const uint16_t* __restrict__ x, float* __restrict__ y, int64_t n) {
     const int64_t i = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 8;

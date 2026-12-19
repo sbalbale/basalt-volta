@@ -85,6 +85,76 @@ bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, co
                float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
     return gr_up_mix_t(lo16, w_up, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
 }
+#ifdef BASALT_VOLTA
+// basalt-volta: gr_up_mix over BF16 rows R on the tensor cores (kernels_body_hc.inc: gr_up_mix_h_hmma_kernel); work: a
+// device buffer for the FP16 codes and scales (false: too small or misaligned, nothing ran)
+bool gr_up_mix_h(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, const float* rs, const float* w_norm,
+                 float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, void* work,
+                 size_t work_bytes) {
+    const auto al = [](const void* p, uintptr_t a) { return ((uintptr_t) p & (a - 1)) == 0; };
+    if (!al(lo16, 16) || !al(w_up, 16) || !al(R, 8) || !al(rs, 16) || !al(w_norm, 16) || !al(mixed, 8) ||
+        !al(mixed16, 8) || !al(mixed_h, 8) || !al(work, 256) || work == nullptr)
+        return false;
+    if (T <= 0) return true;
+    const auto a256 = [](size_t x) { return (x + 255) & ~size_t(255); };
+    const size_t o_wh = a256((size_t) T * LR * 2), o_ls = o_wh + a256((size_t) D * LR * 2),
+                 o_ws = o_ls + a256((size_t) T * 4), o_bad = o_ws + a256((size_t) D * 4), need = o_bad + 256;
+    if (need > work_bytes) return false;
+    char* b = (char*) work;
+    uint16_t* lh = (uint16_t*) b;
+    uint16_t* wh = (uint16_t*) (b + o_wh);
+    float* ls = (float*) (b + o_ls);
+    float* ws = (float*) (b + o_ws);
+    int* bad = (int*) (b + o_bad);
+    const cudaStream_t st = (cudaStream_t) stream;
+    static const bool cmp = [] { const char* e = std::getenv("BASALT_UPMIX_CMP"); return e && e[0] == '1'; }();
+    cudaMemsetAsync(bad, 0, 4 * sizeof(int), st);
+    uh_code_kernel<<<(unsigned) ((T + 7) / 8), 256, 0, st>>>(lo16, T, lh, ls, bad, cmp ? bad + 2 : nullptr);
+    uh_code_kernel<<<(unsigned) ((D + 7) / 8), 256, 0, st>>>(w_up, (int64_t) D, wh, ws, bad + 1, cmp ? bad + 3 : nullptr);
+    check("uh_code");
+    const dim3 g8(N / UV_BD, (unsigned) ((T + UV::BM - 1) / UV::BM));
+    const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
+    if (cmp) {   // the deviation from gr_up_mix_kernel on this launch's rows (FP32 mixed outputs), to stderr
+        static float* buf = nullptr;
+        static unsigned* stats = nullptr;
+        static int64_t cap = 0;
+        static int calls = 0;
+        if (cap < T * N) {
+            if (buf) cudaFree(buf);
+            cudaMalloc(&buf, sizeof(float) * 2 * T * N);
+            cap = T * N;
+        }
+        if (!stats) cudaMalloc(&stats, 64);
+        cudaMemsetAsync(stats, 0, 64, st);
+        gr_up_mix_h_hmma_kernel<<<g8, UV::kThreads, UV_SMEM, st>>>(lh, ls, wh, ws, bad, true, R, rs, w_norm, buf, nullptr,
+                                                                   nullptr, T);
+        gr_up_mix_kernel<uint16_t><<<grid, 256, UM_SMEM, st>>>(lo16, w_up, R, rs, w_norm, buf + T * N, nullptr, nullptr,
+                                                               nullptr, T);
+        uh_cmp_kernel<<<320, 256, 0, st>>>(buf, buf + T * N, T * N, stats);
+        unsigned h[16];
+        int hb[4] = {0, 0, 0, 0};
+        cudaMemcpyAsync(h, stats, 64, cudaMemcpyDeviceToHost, st);
+        cudaMemcpyAsync(hb, bad, 4 * sizeof(int), cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+        double sd[2];
+        unsigned long long nd;
+        std::memcpy(sd, h + 2, sizeof sd);
+        std::memcpy(&nd, h + 6, sizeof nd);
+        float mx;
+        std::memcpy(&mx, h, sizeof mx);
+        std::fprintf(stderr, "upmix-cmp %d T %lld bad %d %d inexact_tokens %d inexact_rows %d max_abs %.4g rms_dev %.4g rms_ref %.4g bf16_diff %llu/%lld\n",
+                     calls++, (long long) T, hb[0], hb[1], hb[2], hb[3], (double) mx, std::sqrt(sd[0] / (double) (T * N)),
+                     std::sqrt(sd[1] / (double) (T * N)), nd, (long long) (T * N));
+    }
+    gr_up_mix_h_hmma_kernel<<<g8, UV::kThreads, UV_SMEM, st>>>(lh, ls, wh, ws, bad, false, R, rs, w_norm, mixed, mixed16,
+                                                               mixed_h, T);
+    check("gr_up_mix_h");
+    gr_up_mix_guard_kernel<uint16_t><<<160, 256, UM_SMEM, st>>>(bad, lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h,
+                                                                T);
+    check("gr_up_mix_guard");
+    return true;
+}
+#endif
 template <bool F8>
 void gr_up_mix_q_t(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const void* ws, const uint16_t* R,
                    const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T,

@@ -149,6 +149,76 @@ __device__ __forceinline__ void mainloop(float (&acc)[T::MT][T::NT][8], ARow a_r
     }
 }
 
+// The same main loop over FP16 operand rows (a_row(r) / b_row(r): uint16_t FP16 codes, K contiguous; nullptr: a zero
+// row): a 32-value stage row is 64 bytes, four 16-byte chunks, staged as they are (no widening); the shared layout,
+// fragments, instruction order and so every sum's chain are mainloop's.
+template <class T, class ARow, class BRow>
+__device__ __forceinline__ void mainloop_f16(float (&acc)[T::MT][T::NT][8], ARow a_row, BRow b_row, int K, uint8_t* smem) {
+    constexpr int kPer = (T::BM + T::BN) * 4 / T::kThreads;
+    static_assert((T::BM + T::BN) * 4 % T::kThreads == 0, "f16 hmma staging");
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp % T::WM, wn = warp / T::WM;
+    const uint32_t sbase = (uint32_t) __cvta_generic_to_shared(smem);
+    const uint16_t* src[kPer];
+    uint32_t dst[kPer];
+#pragma unroll
+    for (int i = 0; i < kPer; ++i) {
+        const int id = tid + i * T::kThreads;
+        const bool isa = id < 4 * T::BM;
+        const int r = isa ? id >> 2 : (id - 4 * T::BM) >> 2, j = id & 3;
+        const uint16_t* row = isa ? a_row(r) : b_row(r);
+        src[i] = row ? row + 8 * j : nullptr;
+        dst[i] = sbase + swz(isa ? r : T::BM + r, j);
+    }
+    uint4 stg[kPer];
+    auto load = [&](int kt) {
+#pragma unroll
+        for (int i = 0; i < kPer; ++i) stg[i] = src[i] ? ldg128(src[i] + kt * T::BK) : make_uint4(0, 0, 0, 0);
+    };
+    auto store = [&](int buf) {
+        const uint32_t off = buf * T::kStageBytes;
+#pragma unroll
+        for (int i = 0; i < kPer; ++i) sts128(dst[i] + off, stg[i].x, stg[i].y, stg[i].z, stg[i].w);
+    };
+    const int p = (lane >> 2) & 3, fr = (lane & 3) + 4 * (lane >> 4);
+    const int arow = wm * T::WTM + (p & 1) * 8 + fr;
+    const int brow = T::BM + wn * T::WTN + (p >> 1) * 8 + fr;
+#pragma unroll
+    for (int mt = 0; mt < T::MT; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < T::NT; ++nt)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[mt][nt][e] = 0.0f;
+    const int KT = K / T::BK;
+    load(0);
+    store(0);
+    __syncthreads();
+#pragma unroll 1
+    for (int kt = 0; kt < KT; ++kt) {
+        const int buf = kt & 1;
+        if (kt + 1 < KT) load(kt + 1);
+        const uint32_t off = sbase + buf * T::kStageBytes;
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            uint4 a[T::MT], b[T::NT];
+#pragma unroll
+            for (int mt = 0; mt < T::MT; ++mt) a[mt] = lds128(off + swz(arow + mt * 16, kk));
+#pragma unroll
+            for (int nt = 0; nt < T::NT; ++nt) b[nt] = lds128(off + swz(brow + nt * 16, kk));
+#pragma unroll
+            for (int mt = 0; mt < T::MT; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < T::NT; ++nt) hmma884(acc[mt][nt], a[mt].x, a[mt].y, b[nt].x, b[nt].y);
+#pragma unroll
+            for (int mt = 0; mt < T::MT; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < T::NT; ++nt) hmma884(acc[mt][nt], a[mt].z, a[mt].w, b[nt].z, b[nt].w);
+        }
+        if (kt + 1 < KT) store(buf ^ 1);
+        __syncthreads();
+    }
+}
+
 // The output coordinates of acc[mt][nt][i] for this lane, relative to the block tile: row (A side, e.g. token)
 // m(mt, i) and column (B side) n(nt, i).
 template <class T>

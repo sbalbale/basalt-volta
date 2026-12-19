@@ -448,6 +448,193 @@ __global__ void __launch_bounds__(UV::kThreads, UV_MINB)
         __syncthreads();
     }
 }
+// basalt-volta: gr_up_mix (BF16 x BF16, the Q6/BF16 packs' hc up rows) on the native Volta tensor cores.  sm_70 has no
+// BF16 MMA (gr_up_mix_kernel's m16n8k16 bf16 runs emulated), but a BF16 value is an FP16 value after a power of two when
+// its row's spread fits FP16's range: every token row of lo16 and every row of w_up takes the 2^s that puts its largest
+// |value| in [2^15, 2^16) and is coded to FP16 (uh_code_kernel).  Every value from 2^-31 of its row's largest up is
+// coded exactly; smaller ones (silu's far tail: most token rows of most layers hold a few) land on FP16's subnormal grid,
+// an error below 2^-40 of the row's largest |value| - far under the f32 HMMA sums' own (measured: the same deviation
+// from gr_up_mix_kernel as rows coded exactly, ~3e-7 relative rms).  The w_up rows of the Q6 pack all code exactly.
+// The tensor core sums the products over k in order in f32 (truncating inside its k4 steps: owner-approved for the
+// prefill hc products), the gate is sum 2^-s_t 2^-s_r (exact), and the mix is gr_up_mix_f8_hmma_kernel's.  A row with
+// Inf / NaN or no usable power (all values below 2^-111) makes the HMMA kernel do nothing and gr_up_mix_guard_kernel run
+// the BF16 kernel over the launch.
+__device__ __forceinline__ float uh_pow2(int e) { return __uint_as_float((unsigned) (127 + e) << 23); }   // |e| <= 126
+__device__ __forceinline__ uint32_t uh_code2(uint32_t w, float sc) {
+    const __half2 h = __floats2half2_rn(__uint_as_float(w << 16) * sc, __uint_as_float(w & 0xffff0000u) * sc);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+__device__ __forceinline__ bool uh_exact2(uint32_t w, uint32_t c, float sc) {
+    const __half2 h = *reinterpret_cast<const __half2*>(&c);
+    return __low2float(h) == __uint_as_float(w << 16) * sc && __high2float(h) == __uint_as_float(w & 0xffff0000u) * sc;
+}
+__device__ __forceinline__ unsigned uh_max2(uint32_t w) { return max(w & 0x7fffu, (w >> 16) & 0x7fffu); }
+// one warp a row of M (BF16 [rows][LR]): codes [rows][LR] FP16 (M 2^s, round to nearest), inv[row] = 2^-s; ++*bad for a
+// row with Inf / NaN or no usable power; with inexact, ++*inexact for a row with a value off FP16's grid (statistics)
+__global__ void __launch_bounds__(256) uh_code_kernel(const uint16_t* __restrict__ M, int64_t rows,
+                                                      uint16_t* __restrict__ codes, float* __restrict__ inv,
+                                                      int* __restrict__ bad, int* __restrict__ inexact) {
+    constexpr int N8 = LR / 8, PER = (N8 + 31) / 32;
+    const int64_t row = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    const uint4* p = reinterpret_cast<const uint4*>(M + row * LR);
+    uint4 v[PER];
+    unsigned mx = 0;
+#pragma unroll
+    for (int i = 0; i < PER; ++i) {
+        const int k = lane + 32 * i;
+        v[i] = k < N8 ? p[k] : make_uint4(0, 0, 0, 0);
+        mx = max(mx, max(max(uh_max2(v[i].x), uh_max2(v[i].y)), max(uh_max2(v[i].z), uh_max2(v[i].w))));
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    bool ok = mx < 0x7f80u;   // no Inf / NaN
+    int s = 0;
+    if (ok && mx != 0) {
+        s = 15 - ilogbf(__uint_as_float(mx << 16));
+        if (s > 126) ok = false;
+    }
+    const float sc = ok ? uh_pow2(s) : 1.0f;
+    uint4* cd = reinterpret_cast<uint4*>(codes + row * LR);
+    bool ex = true;
+#pragma unroll
+    for (int i = 0; i < PER; ++i) {
+        const int k = lane + 32 * i;
+        if (k >= N8) continue;
+        const uint4 c = make_uint4(uh_code2(v[i].x, sc), uh_code2(v[i].y, sc), uh_code2(v[i].z, sc), uh_code2(v[i].w, sc));
+        if (inexact)
+            ex = ex && uh_exact2(v[i].x, c.x, sc) && uh_exact2(v[i].y, c.y, sc) && uh_exact2(v[i].z, c.z, sc) &&
+                 uh_exact2(v[i].w, c.w, sc);
+        cd[k] = c;
+    }
+    if (inexact) ex = __all_sync(0xffffffffu, ex);
+    if (lane == 0) {
+        inv[row] = ok ? uh_pow2(-s) : 1.0f;
+        if (!ok) atomicAdd(bad, 1);
+        if (inexact && !ex) atomicAdd(inexact, 1);
+    }
+}
+#ifndef UH_MINB
+#define UH_MINB 2
+#endif
+__global__ void __launch_bounds__(UV::kThreads, UH_MINB)
+    gr_up_mix_h_hmma_kernel(const uint16_t* __restrict__ lh, const float* __restrict__ ls, const uint16_t* __restrict__ wh,
+                            const float* __restrict__ ws, const int* __restrict__ bad, bool force, const uint16_t* __restrict__ R,
+                            const float* __restrict__ rs, const float* __restrict__ w, float* __restrict__ mixed,
+                            uint16_t* __restrict__ mixed16, uint16_t* __restrict__ mixed_h, int64_t T) {
+    if (!force && (bad[0] | bad[1]) != 0) return;   // gr_up_mix_guard_kernel's launch
+    extern __shared__ __align__(16) uint8_t uh_smem[];
+    const int64_t t0 = (int64_t) blockIdx.y * UV::BM;
+    const int d0 = (int) blockIdx.x * UV_BD;
+    const int tid = threadIdx.x, wm = (tid >> 5) % UV::WM;
+    float acc[UV::MT][UV::NT][8];
+    // B row r: warp half r / 64, stream (r % 64) / 16, d = d0 + 16 (r / 64) + r % 16 (gr_up_mix_f8_hmma_kernel's)
+    volta_fp8_hmma::mainloop_f16<UV>(
+        acc, [&](int r) { return t0 + r < T ? lh + (t0 + r) * LR : (const uint16_t*) nullptr; },
+        [&](int r) { return wh + ((int64_t) ((r & 63) >> 4) * N + d0 + 16 * (r >> 6) + (r & 15)) * LR; }, LR, uh_smem);
+    const volta_fp8_hmma::Frag<UV> f;
+    float* gs = reinterpret_cast<float*>(uh_smem);   // [WTM tokens][c * 32 + d - d0]
+    const int dq = 4 * (tid & 7), tq = tid >> 3;
+    const int d = d0 + dq;
+#pragma unroll 1
+    for (int half = 0; half < UV::WM; ++half) {
+        if (wm == half) {
+#pragma unroll
+            for (int mt = 0; mt < UV::MT; ++mt)
+#pragma unroll
+                for (int c = 0; c < HC; ++c)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int n = f.n(c, i);
+                        gs[(f.m(mt, i) - half * UV::WTM) * UV_GS + c * UV_BD + 16 * (n >> 6) + (n & 15)] = acc[mt][c][i];
+                    }
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int j = 0; j < UV::WTM / 16; ++j) {
+            const int tl = tq + 16 * j;
+            const int64_t t = t0 + half * UV::WTM + tl;
+            if (t >= T) break;
+            const float sa = ls[t];
+            const float4 r4 = *reinterpret_cast<const float4*>(rs + t * HC);
+            const float rsc[HC] = {r4.x, r4.y, r4.z, r4.w};
+            float s4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                const uint2 ru = *reinterpret_cast<const uint2*>(R + t * D + c * N + d);
+                const float4 wv = *reinterpret_cast<const float4*>(w + c * N + d);
+                const float4 sw4 = *reinterpret_cast<const float4*>(ws + c * N + d);
+                const float4 g4 = *reinterpret_cast<const float4*>(gs + tl * UV_GS + c * UV_BD + dq);
+                const float sw[4] = {sw4.x, sw4.y, sw4.z, sw4.w};
+                const float rv4[4] = {__uint_as_float(ru.x << 16), __uint_as_float(ru.x & 0xffff0000u),
+                                      __uint_as_float(ru.y << 16), __uint_as_float(ru.y & 0xffff0000u)};
+                const float wv4[4] = {wv.x, wv.y, wv.z, wv.w};
+                const float gv4[4] = {g4.x, g4.y, g4.z, g4.w};
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float gk = gv4[k] * sa * sw[k];
+                    const float xk = rv4[k] * rsc[c] * wv4[k];   // gr_norm_kernel's value
+                    s4[k] = fmaf(xk, sigm(gk), s4[k]);
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) s4[k] /= (float) HC;
+            const int64_t o = t * N + d;
+            if (mixed) {
+                *reinterpret_cast<float2*>(mixed + o) = make_float2(s4[0], s4[1]);
+                *reinterpret_cast<float2*>(mixed + o + 2) = make_float2(s4[2], s4[3]);
+            }
+            if (mixed16)
+                *reinterpret_cast<uint2*>(mixed16 + o) = make_uint2((uint32_t) bf(s4[0]) | ((uint32_t) bf(s4[1]) << 16),
+                                                                    (uint32_t) bf(s4[2]) | ((uint32_t) bf(s4[3]) << 16));
+            if (mixed_h)
+                *reinterpret_cast<uint2*>(mixed_h + o) = make_uint2((uint32_t) hf(s4[0]) | ((uint32_t) hf(s4[1]) << 16),
+                                                                    (uint32_t) hf(s4[2]) | ((uint32_t) hf(s4[3]) << 16));
+        }
+        __syncthreads();
+    }
+}
+// gr_up_mix_kernel's tiles over the launch (a block loops over them: one short wave when there is nothing to do) when
+// uh_code_kernel found a row without exact codes, else nothing
+template <class RT>
+__global__ void __launch_bounds__(256, 2) gr_up_mix_guard_kernel(const int* __restrict__ bad,
+                                                                const uint16_t* __restrict__ lo16,
+                                                                const uint16_t* __restrict__ w_up, const RT* __restrict__ R,
+                                                                const float* __restrict__ rs, const float* __restrict__ w,
+                                                                float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
+                                                                uint16_t* __restrict__ mixed_h, int64_t T) {
+    if ((bad[0] | bad[1]) == 0) return;
+    extern __shared__ __align__(16) uint16_t um_smem[];
+    const int64_t tiles = (int64_t) (N / UM_BD) * ((T + UM_BM - 1) / UM_BM);
+#pragma unroll 1
+    for (int64_t i = blockIdx.x; i < tiles; i += gridDim.x) {
+        gr_up_mix_block(lo16, w_up, R, rs, w, mixed, mixed16, mixed_h, (uint16_t*) nullptr, T, (int) (i % (N / UM_BD)),
+                        i / (N / UM_BD), um_smem);
+        __syncthreads();
+    }
+}
+// the deviation statistics of the BASALT_UPMIX_CMP check: st[0] max |a - b| (float bits), st[1..2] sum (a-b)^2, sum b^2
+// (doubles at st + 2), st[6] the outputs whose BF16 images differ
+__global__ void uh_cmp_kernel(const float* __restrict__ a, const float* __restrict__ b, int64_t n,
+                              unsigned* __restrict__ st) {
+    double* sd = reinterpret_cast<double*>(st + 2);
+    unsigned long long* cnt = reinterpret_cast<unsigned long long*>(st + 6);
+    float mx = 0.0f;
+    double s2 = 0.0, r2 = 0.0;
+    unsigned long long c = 0;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const float x = a[i], y = b[i], e = fabsf(x - y);
+        mx = fmaxf(mx, e);
+        s2 += (double) e * e;
+        r2 += (double) y * y;
+        c += bf(x) != bf(y);
+    }
+    atomicMax(st, __float_as_uint(mx));
+    atomicAdd(sd, s2);
+    atomicAdd(sd + 1, r2);
+    atomicAdd(cnt, c);
+}
 #endif
 // gr_silu then i8::quantize of its BF16 rows (i8_rows.cuh: the same codes and scale): a warp per token
 // F8: E4M3 codes of the FP32 values with the scale amax / 448 (fp8_a8_quantize's), in place of the int8 image of the
