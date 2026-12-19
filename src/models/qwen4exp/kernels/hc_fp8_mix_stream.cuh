@@ -148,6 +148,42 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
     cp_wait<0>();
     __syncthreads();
     const int g = lane / 4, q = lane % 4;
+#ifdef BASALT_VOLTA
+    // basalt-volta: the K segment's E4M3 products on CUDA cores (exact products, fp32 sums; the MMA chain's adds in a
+    // different order): lane (r = g, q) takes weight row r's bytes 4q..4q+3 and 16+4q..16+4q+3 of every k32 step
+    float vacc[Columns]{};
+    if (warp < Parts) {
+#pragma unroll 4
+        for (int j = 0; j < kDownSteps; ++j) {
+            const std::uint8_t* wf = weights + ((warp * kDownSteps + j) * Rows + g) * 32;
+            const unsigned w0 = *reinterpret_cast<const unsigned*>(wf + 4 * q), w1 = *reinterpret_cast<const unsigned*>(wf + 16 + 4 * q);
+            float wv[8];
+#pragma unroll
+            for (int b = 0; b < 4; ++b) { wv[b] = ::volta::e4m3_val((w0 >> (8 * b)) & 0xffu); wv[4 + b] = ::volta::e4m3_val((w1 >> (8 * b)) & 0xffu); }
+#pragma unroll
+            for (int t = 0; t < Columns; ++t) {
+                const std::uint8_t* xr = codes + t * K + warp * kDownSegmentK + 32 * j;
+                const unsigned x0 = *reinterpret_cast<const unsigned*>(xr + 4 * q), x1 = *reinterpret_cast<const unsigned*>(xr + 16 + 4 * q);
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    vacc[t] = fmaf(wv[b], ::volta::e4m3_val((x0 >> (8 * b)) & 0xffu), vacc[t]);
+                    vacc[t] = fmaf(wv[4 + b], ::volta::e4m3_val((x1 >> (8 * b)) & 0xffu), vacc[t]);
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < Columns; ++t) {
+            vacc[t] += __shfl_xor_sync(0xffffffffu, vacc[t], 1);
+            vacc[t] += __shfl_xor_sync(0xffffffffu, vacc[t], 2);
+        }
+    }
+    __syncthreads();   // the weights are read: their space takes the partials [part][Columns][Rows]
+    float* partial = reinterpret_cast<float*>(stream_storage);
+    if (warp < Parts && q == 0) {
+#pragma unroll
+        for (int t = 0; t < Columns; ++t) partial[(warp * Columns + t) * Rows + g] = vacc[t];
+    }
+#else
     float c[4]{};
     if (warp < Parts) {
 #pragma unroll
@@ -169,6 +205,7 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
         partial[(warp * Columns + g) * Rows + 2 * q] = c[0];
         partial[(warp * Columns + g) * Rows + 2 * q + 1] = c[1];
     }
+#endif
     __syncthreads();
     if (tid < Columns * Rows) {
         const int t = tid / Rows, r = tid % Rows;
