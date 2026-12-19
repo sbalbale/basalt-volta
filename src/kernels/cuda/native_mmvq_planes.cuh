@@ -332,6 +332,113 @@ __global__ void __launch_bounds__(128) volta_q8p_chain_kernel(W ws, SegArgs a, i
                 w.row_scales != nullptr ? __fmul_rn(__fadd_rn(s01, s23), wrow) : qc_out(__fadd_rn(s01, s23), softcap);
     }
 }
+
+// basalt-volta: the chain above for 1 to 8 columns from one read of the weights, K = 512 NS. A block takes 8 rows (a
+// warp a row); lane L streams 16 bytes of each 512-byte step s (half L & 1 of block 16 s + L / 2), every step issued
+// before the grid dependency wait, and the columns' q8_1 sit in shared memory once a block. A block's exact int32 dot
+// (its halves added) goes to shared memory; lane 4 t + c then runs chain c of column t in order (acc = fmaf(d_w * d_x,
+// dot, acc) over blocks c, c + 4, .. from 0) and lane 4 t gives (c0 + c1) + (c2 + c3): the operands and the order of
+// volta_q8p_chain_kernel, so the same bits.
+constexpr int kVqRows = 8;
+template<int NC, int NS>
+struct VqSmem {
+    static constexpr int K = 512 * NS, NB = K / 32, LD = NB + 4;   // LD: lanes 4 t + c of a chain step hit distinct banks
+    int8_t xq[NC][K];
+    float xd[NC][LD];
+    int dot[kVqRows][NC][LD];
+};
+template<int NC, int NS, class W>
+__global__ void __launch_bounds__(32 * kVqRows) volta_q8p_rows_kernel(W ws, SegArgs a, float softcap) {
+    using S = VqSmem<NC, NS>;
+    constexpr int K = S::K, NB = S::NB;
+    __shared__ __align__(16) S sm;
+    const SegPick p = seg_pick(a, int(blockIdx.x));
+    const Q8Planes w = seg_planes(ws, a, int(blockIdx.x));
+    const int tid = int(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+    const int row = p.bx * kVqRows + warp;
+    const bool valid = row < p.n_out;
+    const int r = p.row0 + (valid ? row : p.n_out - 1);
+    const uint4* wr = reinterpret_cast<const uint4*>(w.codes + (size_t) r * K) + lane;
+    uint4 wq[NS];
+#pragma unroll
+    for (int s = 0; s < NS; ++s) wq[s] = __ldg(wr + 32 * s);   // the weights are constant: before the wait
+    const float wrow = w.row_scales != nullptr ? __ldg(w.row_scales + r) : 0.0f;
+    pdl_launch_dependents();
+    pdl_wait();
+    for (int u = tid; u < NC * NB * 2; u += 32 * kVqRows) {   // the columns: x is the launch before's output (plain loads)
+        const int t = u / (2 * NB), e = u - t * (2 * NB), b = e >> 1, h = e & 1;
+        const Q81Block* xb = p.x + (size_t) t * NB + b;
+        const int* src = reinterpret_cast<const int*>(xb->qs) + 4 * h;
+        *reinterpret_cast<int4*>(&sm.xq[t][32 * b + 16 * h]) = make_int4(src[0], src[1], src[2], src[3]);
+        if (h == 0) sm.xd[t][b] = __low2float(xb->ds);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int s = 0; s < NS; ++s)
+#pragma unroll
+        for (int t = 0; t < NC; ++t) {
+            const int4 xv = *reinterpret_cast<const int4*>(&sm.xq[t][512 * s + 16 * lane]);
+            int v = DP4A(int(wq[s].x), xv.x, DP4A(int(wq[s].y), xv.y, DP4A(int(wq[s].z), xv.z, DP4A(int(wq[s].w), xv.w, 0))));
+            v += __shfl_xor_sync(0xffffffffu, v, 1);   // the block whole: exact in any order
+            if ((lane & 1) == 0) sm.dot[warp][t][16 * s + (lane >> 1)] = v;
+        }
+    __syncwarp();
+    const int t = lane >> 2, c = lane & 3;
+    float acc = 0.0f;
+    if (t < NC) {
+        const half* wsc = w.scales + (w.row_scales != nullptr ? 0 : (size_t) r * NB);
+#pragma unroll
+        for (int b = c; b < NB; b += 4) {
+            const float dw = w.row_scales != nullptr ? 1.0f : __half2float(__ldg(wsc + b));
+                        acc = fmaf(__fmul_rn(dw, sm.xd[t][b]), float(sm.dot[warp][t][b]), acc);
+        }
+    }
+    const float s01 = __fadd_rn(acc, __shfl_down_sync(0xffffffffu, acc, 1));   // lane 4 t: c0 + c1, 4 t + 2: c2 + c3
+    const float s23 = __shfl_down_sync(0xffffffffu, s01, 2);
+    if (valid && t < NC && c == 0)
+        p.y[(size_t) t * p.n_out + row] =
+            w.row_scales != nullptr ? __fmul_rn(__fadd_rn(s01, s23), wrow) : qc_out(__fadd_rn(s01, s23), softcap);
+}
+template<int NC, int NS>
+void volta_q8p_rows_launch(const Q8PlanesSegs& ws, const SegArgs& a, int blocks, cudaStream_t s, float softcap) {
+    launch_pdl(volta_q8p_rows_kernel<NC, NS, Q8PlanesSegs>, dim3(unsigned(blocks)), dim3(32 * kVqRows), 0, s, ws, a, softcap);
+}
+template<int NS>
+void volta_q8p_rows_ns(int ncols, const Q8PlanesSegs& ws, const SegArgs& a, int blocks, cudaStream_t s, float softcap) {
+    switch (ncols) {
+    case 1: volta_q8p_rows_launch<1, NS>(ws, a, blocks, s, softcap); break;
+    case 2: volta_q8p_rows_launch<2, NS>(ws, a, blocks, s, softcap); break;
+    case 3: volta_q8p_rows_launch<3, NS>(ws, a, blocks, s, softcap); break;
+    case 4: volta_q8p_rows_launch<4, NS>(ws, a, blocks, s, softcap); break;
+    case 5: volta_q8p_rows_launch<5, NS>(ws, a, blocks, s, softcap); break;
+    case 6: volta_q8p_rows_launch<6, NS>(ws, a, blocks, s, softcap); break;
+    case 7: volta_q8p_rows_launch<7, NS>(ws, a, blocks, s, softcap); break;
+    default: volta_q8p_rows_launch<8, NS>(ws, a, blocks, s, softcap); break;
+    }
+}
+// the launch above where it applies (1 to 8 columns, K 512, 1024 or 2048, 16-byte aligned rows); false: not taken
+bool volta_q8p_rows(const Q8Planes* w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg,
+                    int n_in, int ncols, cudaStream_t s, float softcap) {
+    if (ncols < 1 || ncols > 8 || (n_in != 512 && n_in != 1024 && n_in != 2048)) return false;
+    SegArgs a{};
+    Q8PlanesSegs ws{};
+    int end = 0;
+    for (int i = 0; i < 3; ++i) {
+        const int k = i < n_seg ? i : n_seg - 1;
+        if (((uintptr_t) w[k].codes & 15) != 0 || ((uintptr_t) x[k] & 3) != 0) return false;
+        if (i < n_seg) end += (n_out[k] + kVqRows - 1) / kVqRows;
+        ws.w[i] = w[k];
+        a.end[i] = end;
+        a.row0[i] = row0[k];
+        a.n_out[i] = n_out[k];
+        a.x[i] = x[k];
+        a.y[i] = y[k];
+    }
+    if (n_in == 512) volta_q8p_rows_ns<1>(ncols, ws, a, end, s, softcap);
+    else if (n_in == 1024) volta_q8p_rows_ns<2>(ncols, ws, a, end, s, softcap);
+    else volta_q8p_rows_ns<4>(ncols, ws, a, end, s, softcap);
+    return true;
+}
 #endif
 
 // The int8-row form up to 3 columns, up to 3 matrices of one input in one launch: the planes' chain above (d_w 1,
@@ -520,6 +627,7 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
     }
 #ifdef BASALT_VOLTA
     (void) one;
+    if (volta_q8p_rows(w, row0, n_out, x, y, n_seg, n_in, ncols, s, softcap)) return;
     {
         const unsigned gy = unsigned((ncols + 3) / 4);
         if (ncols == 1) launch_pdl(volta_q8p_chain_kernel<1, Q8PlanesSegs>, dim3(unsigned(end)), dim3(128), 0, s, ws, a, n_in, ncols, softcap);
