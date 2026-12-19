@@ -115,6 +115,12 @@ template <int G> struct PrepareShared {
     float lower[G][CK * CK];
     float inv[G][CK * CK];   // (I + L)^-1, square layout
     float sumsq[NTH / 32][CK];   // the q (warps 0 .. 3) and k (4 .. 7) rows' squares, per warp
+#ifdef BASALT_VOLTA
+    // basalt-volta: the FP16 codes of q, k times 2^14 (the packet the recurrence reads when every one is exact), in qk's
+    // layout: the Gram products take them straight to the tensor cores
+    alignas(16) __half hq[CK * S];
+    __half hk[CK * S];
+#endif
 };
 
 // Block (chunk, key head): a thread per q/k channel of the head for the conv and norm.  The q/k conv, norm and Gram
@@ -165,7 +171,9 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
 #ifdef BASALT_VOLTA
             // exact as FP16 after the power-of-two prescale 2^14 (x * 2^14 is exact in FP32; the FP16 code must give it back)
             const float xs = __bfloat162float(b) * 16384.0f;
-            inexact |= __half2float(__float2half_rn(xs)) != xs;
+            const __half hc = __float2half_rn(xs);
+            inexact |= __half2float(hc) != xs;
+            (tid < S ? sm.hq : sm.hk)[vector_index(r, col)] = hc;
 #endif
         }
     }
@@ -204,6 +212,30 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
     __syncthreads();
 #endif
     // K K^T (warp 0) and Q K^T (warp 1) from the BF16 q/k the recurrence reads
+#ifdef BASALT_VOLTA
+    // basalt-volta: from their exact FP16 codes on the tensor cores (m8n8k4: products exact, FP32 sums truncating as the
+    // owner approved), the sums times 2^-28 (exact); the emulated BF16 products when a code is not exact.  Quad pair qp
+    // of lane (hf, qp, li) takes rows hf * 8 + (qp & 1) * 4 + li of A and of K a k4 step (src/prefill/i8_gemm.cu's map).
+    if (f16_packet) {
+        if (tid < 64) {
+            const __half* a = tid < 32 ? sm.hk : sm.hq;
+            const int qp = (lane >> 2) & 3, hf = lane >> 4, li = lane & 3;
+            const int ra = hf * 8 + (qp & 1) * 4 + li, rb = hf * 8 + (qp >> 1) * 4 + li;
+            float acc[8] = {};
+#pragma unroll
+            for (int k0 = 0; k0 < S; k0 += 4) {
+                const uint2 x = *reinterpret_cast<const uint2*>(a + vector_index(ra, k0));
+                const uint2 y = *reinterpret_cast<const uint2*>(sm.hk + vector_index(rb, k0));
+                ::volta_hmma::hmma884(acc, x.x, x.y, y.x, y.y);
+            }
+#pragma unroll
+            for (int x = 0; x < 8; ++x) {
+                const int r = hf * 8 + (qp & 1) * 4 + (lane & 1) + (x & 2), c = ((x >> 2) & 1) * 8 + (qp >> 1) * 4 + (lane & 2) + (x & 1);
+                sm.gram[warp][r * CK + c] = acc[x] * (1.0f / 268435456.0f);
+            }
+        }
+    } else
+#endif
     if (tid < 64) {
         const __nv_bfloat16* a = tid < 32 ? sm.qk.k : sm.qk.q;
         float acc[2][4] = {};
@@ -267,19 +299,13 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
     uint4* qd = reinterpret_cast<uint4*>(qk_out + (int64_t) qh * chunks + chunk);
     const uint4* qs4 = reinterpret_cast<const uint4*>(&sm.qk);
 #ifdef BASALT_VOLTA
-    if (f16_packet) {
+    if (f16_packet) {   // the codes the norm stored (hq then hk: the packet's q then k)
+        static_assert(sizeof(sm.hq) + sizeof(sm.hk) == sizeof(QkChunk), "");
+        const uint4* hq4 = reinterpret_cast<const uint4*>(sm.hq);
+        const uint4* hk4 = reinterpret_cast<const uint4*>(sm.hk);
+        constexpr int NQ = (int) (sizeof(sm.hq) / 16);
 #pragma unroll
-        for (int i = tid; i < (int) (sizeof(QkChunk) / 16); i += NTH) {
-            uint4 w = qs4[i];
-            uint32_t* u = reinterpret_cast<uint32_t*>(&w);
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const __half2 h = __floats2half2_rn(__uint_as_float(u[k] << 16) * 16384.0f,
-                                                    __uint_as_float(u[k] & 0xffff0000u) * 16384.0f);
-                u[k] = *reinterpret_cast<const uint32_t*>(&h);
-            }
-            qd[i] = w;
-        }
+        for (int i = tid; i < (int) (sizeof(QkChunk) / 16); i += NTH) qd[i] = i < NQ ? hq4[i] : hk4[i - NQ];
         return;
     }
 #endif
