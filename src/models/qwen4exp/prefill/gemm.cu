@@ -34,6 +34,9 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "ple_warm.hpp"
+#ifdef BASALT_VOLTA
+#include "bf16s_volta.cuh"
+#endif
 
 
 namespace basalt::prefill {
@@ -323,6 +326,18 @@ void warn_width_fallback(Pinned& p, int64_t T, int64_t N, int64_t K) {
                      (long long) T, (long long) N, (long long) K);
 }
 
+#ifdef BASALT_VOLTA
+// basalt-volta: BF16 products on the tensor cores through exact FP16 codes (bf16s_volta.cuh) instead of cuBLAS's FP32
+// SIMT emulation of BF16; BASALT_VOLTA_BF16S=0 keeps cuBLAS (and its warm-ups)
+bool bf16s_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_VOLTA_BF16S");
+        return e == nullptr || *e == '\0' || *e != '0';
+    }();
+    return on;
+}
+#endif
+
 detail::PleWarmGate& ple_warm_gate() {
     static detail::PleWarmGate gate;
     return gate;
@@ -361,6 +376,9 @@ bool Gemm::prepare_handle(std::string& err) {
                (size_t) std::max(N16 * K16, HD * E) * 2 + (96u << 20);
     };
     if (!have_mem || !detail::ple_warm_fits(free_b, warm_need(4096))) return true;
+#ifdef BASALT_VOLTA
+    if (bf16s_on()) return true;   // the PLE products run on bf16s_volta.cuh: no cuBLAS kernel to load
+#endif
     std::vector<int64_t> warm_t = {4096};
     for (const int64_t t : {16384, 32768}) {
         if (detail::ple_warm_fits(free_b, warm_need(t), 4ull << 30)) warm_t.push_back(t);   // leave the card's other users their room
@@ -396,6 +414,9 @@ bool Gemm::prepare_handle(std::string& err) {
 }
 
 void Gemm::warm_ple_products(int64_t rows) {
+#ifdef BASALT_VOLTA
+    if (bf16s_on()) return;
+#endif
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -537,6 +558,20 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 
 void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                    float beta, const char* what) {
+#ifdef BASALT_VOLTA
+    if (type == CUDA_R_16BF && bf16s_on() && !thin_fits(X, W, N, K, beta)) {
+        bf16s::Seg sg{W, Y, ldy, (int) N, 0};
+        if (workspace_ != nullptr && bf16s::fits(X, &sg, 1, T, K, beta, ws_bytes_)) {
+            bf16s::run(X, &sg, 1, T, K, beta, workspace_, (cudaStream_t) stream_);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                basalt::log::error("basalt", "prefill gemm: bf16s product: %s", cudaGetErrorString(e));
+                std::exit(1);
+            }
+            return;
+        }
+    }
+#endif
     if ((type == CUDA_R_16BF || type == CUDA_R_16F) && thin_fits(X, W, N, K, beta)) {
         thin(type == CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
         return;
