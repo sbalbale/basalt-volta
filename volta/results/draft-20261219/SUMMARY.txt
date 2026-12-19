@@ -1,0 +1,20 @@
+Q6 drafting sweep, 2026-12-19 (bin md5 15a1f9f705fa, Q6 UD-Q6_K_XL pack), standard flags
+--kv int8 --max-running 2 --max-context 262144 --vision dynamic --ple-io direct, BASALT_PLE_GGUF engram-BF16, port 8103.
+Greedy, 3 reps per point, medians. single = mean of per-prompt medians over q1 extract, q2 code, q4 reason (think),
+q5 tool, essay (512 max tokens each). dual = 2 concurrent 512-token essays, aggregate. long = 17k p20k prompt + 384 decode.
+acc/dl/hit = server done-line medians over the single-stream requests (dl = tokens per verify window).
+
+config                         single  dual   17k->dec  acc  dl   hit   per-rep single means
+--drafter mtp (current)        105.4   122.1  117.9     80   5.0  84.8  105.4 103.4 106.6
+--drafter dflash2               86.3    92.2   89.4     68   4.0  85.8  86.9 86.6 86.7
+--drafter mtp --spec 4         107.1   120.0  119.7     89   3.5  86.8  109.0 107.1 106.9
+--drafter mtp --spec 3         105.1   123.2  115.5     89   2.9  88.2  106.2 105.1 105.3
+--drafter mtp --adapt-swaps 96 108.8   117.4  120.4     79   4.9  87.1  106.5 111.9 107.4
+--drafter dmtp                 n/a: Q6 pack has no dmtp section (server refuses to load)
+not run (GPU handed to the overnight quality suites at 22:50): spec 6, suffix-draft 0, mtp-max-t 4,
+spec4+adapt-swaps96 combo, NVFP4 regression check, GSM8K.
+
+Verdict: no drafting setting moves Q6 decode beyond noise (+/-5 tok/s); spec 4 and adapt-swaps 96 each read +1.5-3%
+on single stream, 0 to -4% on dual. dflash2 is -18% (worse on every prompt type, incl. code/JSON). The draft policy
+already prices windows by measured round time, so the cap matters little. Suggested (untested as a combo):
+--drafter mtp --spec 4 --adapt-swaps 96.  Drafting is exact for greedy, so GSM8K is unaffected by these flags.

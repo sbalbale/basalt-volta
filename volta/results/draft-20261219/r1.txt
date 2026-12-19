@@ -1,0 +1,10 @@
+base|/opt/basalt-volta/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt|--drafter mtp|full
+dmtp|/opt/basalt-volta/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt|--drafter dmtp|full
+dflash2|/opt/basalt-volta/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt|--drafter dflash2|full
+s4|/opt/basalt-volta/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt|--drafter mtp --spec 4|full
+s3|/opt/basalt-volta/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt|--drafter mtp --spec 3|full
+sw96|/opt/basalt-volta/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt|--drafter mtp --adapt-swaps 96|full
+s6|/opt/basalt-volta/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt|--drafter mtp --spec 6|full
+suf0|/opt/basalt-volta/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt|--drafter mtp --suffix-draft 0|full
+maxt4|/opt/basalt-volta/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt|--drafter mtp --mtp-max-t 4|full
+base2|/opt/basalt-volta/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt|--drafter mtp|full
