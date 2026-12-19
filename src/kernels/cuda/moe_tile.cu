@@ -489,24 +489,36 @@ __device__ __forceinline__ void sub_dot(uint32_t c0, uint32_t c1, uint32_t sb, c
     }
 }
 
-// a row's (K values, NVFP4 rows of K/64 36-byte blocks) chain partials of this lane, for n entries' activation rows
-template<int K, int NT>
-__device__ __forceinline__ void row_dot(const uint8_t* row, const uint16_t* const (&xr)[NT], int n, int lane, float (&acc)[NT][4]) {
-    constexpr int SB = K / 16;   // sub-blocks
+// a row's words this lane reads (K values, NVFP4 rows of K/64 36-byte blocks): sub-block lane + 32 i
+template<int K>
+struct RowW {
+    static constexpr int SB = K / 16, N = (SB + 31) / 32;
+    uint32_t sb[N], c0[N], c1[N];
+    __device__ __forceinline__ void load(const uint8_t* row, int lane) {
 #pragma unroll
-    for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.0f;
-#pragma unroll
-    for (int i = 0; i < (SB + 31) / 32; ++i) {
-        const int sbi = lane + 32 * i;
-        if (SB % 32 != 0 && sbi >= SB) break;
-        const int b = sbi >> 2, c = sbi & 3;
-        const uint8_t* blk = row + b * 36;
-        const uint32_t sb = __ldg(blk + c);
-        const uint32_t c0 = __ldg(reinterpret_cast<const uint32_t*>(blk + 4 + 8 * c));
-        const uint32_t c1 = __ldg(reinterpret_cast<const uint32_t*>(blk + 8 + 8 * c));
-        sub_dot<NT>(c0, c1, sb, xr, b * 64 + 16 * c, n, acc);
+        for (int i = 0; i < N; ++i) {
+            const int sbi = lane + 32 * i;
+            if (SB % 32 != 0 && sbi >= SB) break;
+            const uint8_t* blk = row + (sbi >> 2) * 36;
+            const int c = sbi & 3;
+            sb[i] = __ldg(blk + c);
+            c0[i] = __ldg(reinterpret_cast<const uint32_t*>(blk + 4 + 8 * c));
+            c1[i] = __ldg(reinterpret_cast<const uint32_t*>(blk + 8 + 8 * c));
+        }
     }
-}
+    // the chain partials of this lane, for n entries' activation rows
+    template<int NT>
+    __device__ __forceinline__ void dot(const uint16_t* const (&xr)[NT], int n, int lane, float (&acc)[NT][4]) const {
+#pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+            const int sbi = lane + 32 * i;
+            if (SB % 32 != 0 && sbi >= SB) break;
+            sub_dot<NT>(c0[i], c1[i], sb[i], xr, (sbi >> 2) * 64 + 16 * (sbi & 3), n, acc);
+        }
+    }
+};
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -541,8 +553,11 @@ __global__ void __launch_bounds__(kWarps * 32) gate_up_kernel(xt::Plan P, Native
     for (int k = 0; k < kChW; ++k) {
         const int i = rblk * kChB + w * kChW + k;
         float ga[kTP][4], ua[kTP][4];
-        row_dot<kHidden, kTP>(blob + (size_t) i * ROWB, xr, m, lane, ga);
-        row_dot<kHidden, kTP>(blob + L.up_off + (size_t) i * ROWB, xr, m, lane, ua);
+        RowW<kHidden> wg, wu;
+        wg.load(blob + (size_t) i * ROWB, lane);
+        wu.load(blob + L.up_off + (size_t) i * ROWB, lane);
+        wg.dot<kTP>(xr, m, lane, ga);
+        wu.dot<kTP>(xr, m, lane, ua);
         const int pos = xt::xh_pos(i);
 #pragma unroll
         for (int t = 0; t < kTP; ++t) {
@@ -575,10 +590,14 @@ __global__ void __launch_bounds__(kWarps * 32) down_kernel(xt::Plan P, NativeExp
     const uint16_t* hr[kTP];
 #pragma unroll
     for (int t = 0; t < kTP; ++t) hr[t] = Hin + (size_t) (e0 + t0 + (t < m ? t : 0)) * kFf;
+    RowW<kFf> wd[kChW];
+#pragma unroll
+    for (int k = 0; k < kChW; ++k) wd[k].load(blob + L.down_off + (size_t) (rblk * kChB + w * kChW + k) * ROWB, lane);
+#pragma unroll
     for (int k = 0; k < kChW; ++k) {
         const int ch = rblk * kChB + w * kChW + k;
         float acc[kTP][4];
-        row_dot<kFf, kTP>(blob + L.down_off + (size_t) ch * ROWB, hr, m, lane, acc);
+        wd[k].dot<kTP>(hr, m, lane, acc);
 #pragma unroll
         for (int t = 0; t < kTP; ++t) {
             if (t >= m) break;
