@@ -466,6 +466,113 @@ void launch_skv(const void* w0, float* y0, int n0, const void* w1, float* y1, in
 }
 #endif  // BASALT_VOLTA
 
+#ifdef BASALT_VOLTA
+// basalt-volta: dense_sk_kernel at K = 4096 (CH = 8) for windows of six to eight tokens.  The tile kernel's
+// T * 4 block dots held across the chains (112 registers at T = 8) and its window staged whole (T * 4 KB of codes) let
+// two CTAs an SM run: 160 of the 256 CTAs, the rest a second wave behind them.  Here a lane takes the window token after
+// token: the token's four block dots, then its chain step at once (lanes of chunks 0..5 from 0, lanes of chunks 6, 7
+// from lane L - 24's value, dense_sk_kernel's pred), the codes staged four tokens a pass, three CTAs an SM.  The dots, the chains, the
+// logical warps' sums and the row scale are dense_sk_kernel's, in its order: the same bits.
+template <int T>
+__global__ void __launch_bounds__(kRowsPerCta * 32, 3) dense_sk8_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0,
+                                                                       int n0, const uint8_t* __restrict__ w1,
+                                                                       float* __restrict__ y1, int n1,
+                                                                       const uint8_t* __restrict__ x) {
+    static_assert(T >= 1 && T <= 8, "a tile of one to eight columns");
+    using C = Chain<8>;
+    constexpr int K = C::K, NB = C::NB, NBL = C::NBL;
+    constexpr int TP = T < 4 ? T : 4;   // tokens a pass
+    __shared__ __align__(16) int8_t codes[TP][K];
+    __shared__ float dsc[TP][NB];
+    __shared__ float part[kRowsPerCta][TP][32];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g = blockIdx.x * kRowsPerCta + warp;
+    const bool second = g >= n0;
+    const int row = second ? g - n0 : g, n_out = second ? n1 : n0;
+    const uint8_t* wm = second ? w1 : w0;
+    uint4 wv[8];
+    if (g < n0 + n1) {
+        const uint8_t* wr = wm + (size_t) row * K + (size_t) lane * 8 * 16;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) wv[i] = __ldg(reinterpret_cast<const uint4*>(wr) + i);
+    }
+    const float rscale = g < n0 + n1 ? __ldg(reinterpret_cast<const float*>(wm + (size_t) n_out * K) + row) : 0.0f;
+    float* y = second ? y1 : y0;
+    const int pred = C::pred(lane) & 31;
+    const bool first = C::step(lane) == 0;
+#pragma unroll 1
+    for (int t0 = 0; t0 < T; t0 += TP) {
+        if (t0 > 0) __syncthreads();   // the pass before is read
+        for (int u = tid; u < TP * NB; u += kRowsPerCta * 32) {
+            const int tt = u / NB, b = u - tt * NB;
+            if (t0 + tt < T) {
+                const uint8_t* blk = x + ((size_t) (t0 + tt) * NB + b) * kQ81B;
+                dsc[tt][b] = __half2float(*reinterpret_cast<const __half*>(blk));
+                const uint32_t* q = reinterpret_cast<const uint32_t*>(blk + 4);
+                uint4 a0, a1;
+                a0.x = q[0]; a0.y = q[1]; a0.z = q[2]; a0.w = q[3];
+                a1.x = q[4]; a1.y = q[5]; a1.z = q[6]; a1.w = q[7];
+                *reinterpret_cast<uint4*>(&codes[tt][C::chunk_off(b / NBL, 2 * (b % NBL))]) = a0;
+                *reinterpret_cast<uint4*>(&codes[tt][C::chunk_off(b / NBL, 2 * (b % NBL) + 1)]) = a1;
+            }
+        }
+        __syncthreads();
+        if (g < n0 + n1) {
+#pragma unroll
+            for (int tt = 0; tt < TP; ++tt) {
+                if (t0 + tt < T) {
+                    float dv[NBL];
+#pragma unroll
+                    for (int k = 0; k < NBL; ++k) {
+                        const uint4 a0 = *reinterpret_cast<const uint4*>(&codes[tt][C::chunk_off(lane, 2 * k)]);
+                        const uint4 a1 = *reinterpret_cast<const uint4*>(&codes[tt][C::chunk_off(lane, 2 * k + 1)]);
+                        const uint4 b0 = wv[2 * k], b1 = wv[2 * k + 1];
+                        int s = __dp4a((int) b0.x, (int) a0.x, 0);
+                        s = __dp4a((int) b0.y, (int) a0.y, s);
+                        s = __dp4a((int) b0.z, (int) a0.z, s);
+                        s = __dp4a((int) b0.w, (int) a0.w, s);
+                        s = __dp4a((int) b1.x, (int) a1.x, s);
+                        s = __dp4a((int) b1.y, (int) a1.y, s);
+                        s = __dp4a((int) b1.z, (int) a1.z, s);
+                        s = __dp4a((int) b1.w, (int) a1.w, s);
+                        dv[k] = (float) s;
+                    }
+                    float a = 0.0f;   // step 0: chunks 0..5 from 0
+#pragma unroll
+                    for (int k = 0; k < NBL; ++k) a = fmaf(dsc[tt][lane * NBL + k], dv[k], a);
+                    const float in = __shfl_sync(0xffffffffu, a, pred);
+                    if (!first) {   // step 1: chunks 6, 7 after chunks 0, 1
+                        a = in;
+#pragma unroll
+                        for (int k = 0; k < NBL; ++k) a = fmaf(dsc[tt][lane * NBL + k], dv[k], a);
+                    }
+                    part[warp][tt][lane] = a;
+                }
+            }
+            __syncwarp();
+            if (lane < TP && t0 + lane < T) {   // the logical warps' sums: dense_sk_kernel's order
+                const float* pw = part[warp][lane];
+                float h[4];
+#pragma unroll
+                for (int hb = 0; hb < 4; ++hb) {
+                    float v = pw[C::last(0, hb)];
+#pragma unroll
+                    for (int q = 1; q < C::Q; ++q) v += pw[C::last(q, hb)];
+                    h[hb] = v;
+                }
+                y[(size_t) (t0 + lane) * n_out + row] = __fmul_rn((h[0] + h[1]) + (h[2] + h[3]), rscale);
+            }
+            __syncwarp();
+        }
+    }
+}
+template <int T>
+void launch_sk8(const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
+    dense_sk8_kernel<T><<<dim3((unsigned) ((n0 + n1) / kRowsPerCta)), dim3(kRowsPerCta * 32), 0, s>>>(
+        (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
+}
+#endif  // BASALT_VOLTA
+
 template <int T, int CH>
 void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
     launch_pdl(dense_sk_kernel<T, CH>, dim3((unsigned) ((n0 + n1) / kRowsPerCta), (unsigned) tiles), dim3(kRowsPerCta * 32), (size_t) 0,
@@ -503,6 +610,14 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
             case 6: launch_skv<6, CH>(w0, y0, n0, w1, y1, n1, x, s); return;
             case 7: launch_skv<7, CH>(w0, y0, n0, w1, y1, n1, x, s); return;
             case 8: launch_skv<8, CH>(w0, y0, n0, w1, y1, n1, x, s); return;
+            default: break;
+        }
+    }
+    if constexpr (CH == 8) {   // basalt-volta: K = 4096 windows of six to eight columns in dense_sk8_kernel, the same bits
+        switch (ncols) {
+            case 6: launch_sk8<6>(w0, y0, n0, w1, y1, n1, x, s); return;
+            case 7: launch_sk8<7>(w0, y0, n0, w1, y1, n1, x, s); return;
+            case 8: launch_sk8<8>(w0, y0, n0, w1, y1, n1, x, s); return;
             default: break;
         }
     }
