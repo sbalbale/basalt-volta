@@ -1,6 +1,6 @@
 == q4-2x-nvfp4P kv=nvfp4 model=models/Qwen4-35B-A3B-NVFP4.basalt slots=2 bin=5750e46a567e Sat Dec 19 17:51:34 UTC 2026
 UP
-/opt/basalt-volta-lab/kvfp4/cmp.sh: line 7: $EL: ambiguous redirect
+<lab>/kvfp4/cmp.sh: line 7: $EL: ambiguous redirect
 enginelog /root/.cache/basalt/2b6e2668d86e1b56/engine.log
 /root/.cache/basalt/2b6e2668d86e1b56/engine.log from 
 RAW: {"error": {"type": "server_error", "message": "cudaMalloc(130175488) for the weight arena failed (out of memory): 113 MiB of 16144 MiB VRAM free on this GPU. The arena is allocated first, before the KV and expert caches: another program (or an engine that is still exiting) holds the rest - nvidia-smi / rocm-smi lists them; the next request restarts it"}}

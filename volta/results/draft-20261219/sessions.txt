@@ -1,12 +1,12 @@
-== base Sat Dec 19 20:16:49 UTC 2026 model=/opt/basalt-volta/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt flags=--drafter mtp bin=15a1f9f705fa
+== base Sat Dec 19 20:16:49 UTC 2026 model=<basalt-volta>/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt flags=--drafter mtp bin=15a1f9f705fa
 == end base Sat Dec 19 20:19:02 UTC 2026
-== dmtp Sat Dec 19 20:36:54 UTC 2026 model=/opt/basalt-volta/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt flags=--drafter dmtp bin=15a1f9f705fa
+== dmtp Sat Dec 19 20:36:54 UTC 2026 model=<basalt-volta>/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt flags=--drafter dmtp bin=15a1f9f705fa
 == end dmtp Sat Dec 19 20:36:58 UTC 2026
-== dflash2 Sat Dec 19 21:02:11 UTC 2026 model=/opt/basalt-volta/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt flags=--drafter dflash2 bin=15a1f9f705fa
+== dflash2 Sat Dec 19 21:02:11 UTC 2026 model=<basalt-volta>/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt flags=--drafter dflash2 bin=15a1f9f705fa
 == end dflash2 Sat Dec 19 21:04:46 UTC 2026
-== s4 Sat Dec 19 21:30:09 UTC 2026 model=/opt/basalt-volta/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt flags=--drafter mtp --spec 4 bin=15a1f9f705fa
+== s4 Sat Dec 19 21:30:09 UTC 2026 model=<basalt-volta>/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt flags=--drafter mtp --spec 4 bin=15a1f9f705fa
 == end s4 Sat Dec 19 21:32:22 UTC 2026
-== s3 Sat Dec 19 21:53:40 UTC 2026 model=/opt/basalt-volta/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt flags=--drafter mtp --spec 3 bin=15a1f9f705fa
+== s3 Sat Dec 19 21:53:40 UTC 2026 model=<basalt-volta>/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt flags=--drafter mtp --spec 3 bin=15a1f9f705fa
 == end s3 Sat Dec 19 21:55:54 UTC 2026
-== sw96 Sat Dec 19 22:08:21 UTC 2026 model=/opt/basalt-volta/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt flags=--drafter mtp --adapt-swaps 96 bin=15a1f9f705fa
+== sw96 Sat Dec 19 22:08:21 UTC 2026 model=<basalt-volta>/models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt flags=--drafter mtp --adapt-swaps 96 bin=15a1f9f705fa
 == end sw96 Sat Dec 19 22:10:35 UTC 2026

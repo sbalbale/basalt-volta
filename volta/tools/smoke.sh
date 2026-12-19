@@ -1,6 +1,6 @@
 #!/bin/bash
-# runs on ai-volta: smoke.sh "<extra serve flags>"
-cd /opt/basalt-volta
+# runs on the V100 host: smoke.sh "<extra serve flags>"
+cd ${BASALT_DIR:-.}
 p=$(pgrep -x basalt); [ -n "$p" ] && kill $p && sleep 5
 for q in $(ss -ltnpH "sport = :8093" | grep -o "pid=[0-9]*" | cut -d= -f2); do kill $q; done; sleep 2
 : > /tmp/memguard.log

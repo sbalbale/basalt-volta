@@ -1,7 +1,7 @@
 # dbench.py URL SERVERLOG OUTJSONL MODE(full|quick|gsm) TAG
 import json, sys, time, threading, urllib.request, re, statistics as st
 URL, LOG, OUT, MODE, TAG = sys.argv[1:6]
-B = "/opt/llama-qwen4/bench"
+B = "bench"
 logpos = [0]
 def newdone():
     with open(LOG, errors="replace") as f:

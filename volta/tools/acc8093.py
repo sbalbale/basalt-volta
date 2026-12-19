@@ -1,7 +1,7 @@
 # accuracy probe: greedy outputs for 20 fixed prompts + GSM8K first N (thinking off). usage: acc.py <tag> [N]
 import json, re, sys, time, urllib.request
 URL, KEY, MODEL = 'http://127.0.0.1:8093/v1/chat/completions', 'x', 'qwen4-35b-a3b'
-D = '/opt/strata-main/test/acc'
+D = 'acc'
 def chat(msg, mt):
     body = {'model': MODEL, 'messages': [{'role': 'user', 'content': msg}], 'max_tokens': mt, 'temperature': 0,
             'top_k': 1, 'top_p': 1, 'reasoning_effort': 'none', 'stream': False}

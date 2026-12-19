@@ -1,6 +1,6 @@
 // basalt-volta lab harness: split_d_nvfp4_hmma_kernel (Volta m8n8k4) vs split_d_nvfp4_kernel (the upstream kernel,
 // sm_80 MMAs emulated) vs an FP64 host reference of the upstream NVFP4-KV math (the same E2M1 x E4M3 dequant, the
-// FWHT-rotated query rounded to FP16, softmax, inverse rotation).  Build (ai-volta):
+// FWHT-rotated query rounded to FP16, softmax, inverse rotation).  Build (on the V100 host):
 //   nvcc -O3 -std=c++17 -arch=sm_70 -DBASALT_VOLTA -I include -I src -I src/models/qwen4exp/kernels tests/volta/nv4_split_d_harness.cu
 #include "volta/volta_compat.cuh"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"

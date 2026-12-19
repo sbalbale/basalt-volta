@@ -1,5 +1,5 @@
 # basalt-volta: Volta speedup research (2026-12-18)
-Quality rule (Sean 2026-12-18): the reference is upstream Basalt numerics, not f16. dp4a with q8_1 activations matches upstream and is the chosen int8 path. Rejected as lossy vs upstream: f16 accumulation (HFMA2 GEMV, f16-acc MMA), __expf, expert skipping/deferral/budgets, dynamic top-k, low-precision expert swaps, relaxed draft acceptance.
+Quality rule (2026-12-18): the reference is upstream Basalt numerics, not f16. dp4a with q8_1 activations matches upstream and is the chosen int8 path. Rejected as lossy vs upstream: f16 accumulation (HFMA2 GEMV, f16-acc MMA), __expf, expert skipping/deferral/budgets, dynamic top-k, low-precision expert swaps, relaxed draft acceptance.
 Box facts: PCIe Gen3 x16 confirmed (~11 GB/s pinned); GPU 300 W limit, no throttle at idle, persistence on.
 
 ## Merged priority (feeds Stage 2/3 port order)
@@ -12,7 +12,7 @@ Box facts: PCIe Gen3 x16 confirmed (~11 GB/s pinned); GPU 300 W limit, no thrott
 7. Gated delta-net: f32 state; Strata GDN_REC_WARP=2 (+6-9% recurrence) to evaluate.
 8. Prefill GEMM: m884 128x256x16 tiles, f32-acc; Strata i8h_volta.cuh fragment layout as reference.
 9. Micro: 128-bit loads, ld.global.cs for streamed weights, smem carveout, FFMA epilogues.
-10. Host: keep cooling checked under load (nvidia-smi -q -d PERFORMANCE); clocks/power from Proxmox host only, small gain.
+10. Host: keep cooling checked under load (nvidia-smi -q -d PERFORMANCE); clocks/power from the hypervisor host only, small gain.
 
 ## Sources by agent
 # Agent 1: tensor cores / kernels
@@ -55,4 +55,4 @@ Back-of-envelope: 1 expert ~1.76 MB, ~190 misses/token -> PCIe ceiling ~36 tok/s
 2. Fusion + CUDA graphs: llama.cpp fusions +37-43% on Qwen3-30B-A3B (4090/5090). Graphs supported sm_70/12.x. Keep graph static via device-side expert IDs. BE/LFP.
 3. CPU expert overlap (AVX2, pin 1 thread/core, keep 1 core for launch thread). LFP. Avoid expert deferral.
 4. Megakernel: no Volta implementations; last.
-5. Clocks: memory clock fixed 877 MHz so small gain; check thermal throttle (nvidia-smi -q -d PERFORMANCE); persistence mode + power limit from Proxmox host, not LXC.
+5. Clocks: memory clock fixed 877 MHz so small gain; check thermal throttle (nvidia-smi -q -d PERFORMANCE); persistence mode + power limit from the hypervisor host, not the container.

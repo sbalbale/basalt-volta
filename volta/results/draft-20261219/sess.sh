@@ -1,12 +1,12 @@
 #!/bin/bash
 # sess.sh TAG MODEL "FLAGS" [full|quick|gsm] : one exclusive server session on :8103 (run via gpu_run.sh)
 TAG=$1; MODEL=$2; FLAGS=$3; MODE=${4:-full}
-D=/opt/basalt-volta-lab/draft; LOG=$D/srv-$TAG.log; OUT=$D/res.jsonl
+D=${LAB:-/tmp/basalt-volta-lab}/draft; LOG=$D/srv-$TAG.log; OUT=$D/res.jsonl
 [ $(date -u +%H%M) -ge 0350 ] && [ $(date -u +%H%M) -lt 0500 ] && { echo TOO-LATE; exit 4; }
 ss -ltnH "sport = :8103" | grep -q . && { echo PORT8103-BUSY; exit 2; }
 pgrep -x basalt >/dev/null && { echo BASALT-RUNNING; pgrep -a -x basalt; exit 3; }
-cd /opt/basalt-volta
-export BASALT_PLE_GGUF=/opt/llama-qwen4/models/engram-BF16.gguf CUDA_VISIBLE_DEVICES=0
+cd ${BASALT_DIR:-.}
+export BASALT_PLE_GGUF=${ENGRAM_GGUF:-models/engram-BF16.gguf} CUDA_VISIBLE_DEVICES=0
 echo "== $TAG $(date -u) model=$MODEL flags=$FLAGS bin=$(md5sum bin/basalt | cut -c1-12)" | tee -a $D/sessions.txt
 setsid bin/basalt serve $MODEL --host 127.0.0.1 --port 8103 --ple-io direct --kv int8 --max-running 2 --max-context 262144 --vision dynamic $FLAGS > $LOG 2>&1 < /dev/null &
 PG=$!

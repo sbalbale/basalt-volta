@@ -20,7 +20,7 @@ alive
 [server] placed   cuda0 13.8GiB 17.4s
 [server] warning: fallback: GDN qkv + z without dense_tc_pair (types 8 / 8)
 [server] loaded   38.9GiB 18.2s  cuda0=13.8GiB ram=25.1GiB
-/opt/strata-main/test/results/basalt-20261219-055551.txt
+<strata>/test/results/basalt-20261219-055551.txt
 decode {"prompt_n": 48, "ttft": 0.3, "pp_tps": 161.7, "gen_n": 512, "tg_tps": 89.5, "wall": 6.0, "srv_pp": 171.1, "srv_tg": 89.5, "draft_acc": [217, 4
 decode {"prompt_n": 48, "ttft": 0.06, "pp_tps": 826.5, "gen_n": 512, "tg_tps": 95.3, "wall": 5.4, "srv_pp": 124.7, "srv_tg": 95.2, "draft_acc": [228, 
 prefill {"prompt_n": 17382, "ttft": 6.99, "pp_tps": 2488.1, "gen_n": 16, "tg_tps": 58.9, "wall": 7.2, "srv_pp": 2510.5, "srv_tg": 63.8, "draft_acc": [

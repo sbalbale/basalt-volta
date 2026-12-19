@@ -1,45 +1,78 @@
 # basalt-volta: Basalt on the Tesla V100 (sm_70)
 
-This is a private fork of [Basalt](https://github.com/jesdga95/basalt) that runs Qwen4-35B-A3B on a single Tesla V100-SXM2
-16 GB (compute capability 7.0). Upstream Basalt only builds for Blackwell (sm_120/121). The goal is to replace
-Strata as the homelab's production engine, which means beating it on speed with no quality loss.
-It is not meant for upstream: Basalt's CONTRIBUTING rules out older-card main paths.
+> **Unofficial community fork.** This repository is not affiliated with, endorsed by or supported by the Basalt project
+> or its author. Please do not file Volta or V100 issues upstream; open them in this repository instead.
 
-Branch `volta`, based on upstream 72a7274. The upstream README follows below the line.
+basalt-volta is a fork of [Basalt](https://github.com/jesdga95/basalt) that runs Basalt's Qwen4-35B-A3B (`qwen4exp`) path on
+NVIDIA Volta GPUs (Tesla V100, compute capability 7.0). Upstream Basalt only builds for Blackwell (sm_120/121); this fork adds
+Volta variants of the kernels that path uses. Basalt's CONTRIBUTING rules out main paths for older cards, so these changes
+are kept here and not proposed upstream.
 
-## Host
+Basalt is written by Jesús Gulfo ([jesdga95](https://github.com/jesdga95)) and released under the MIT license; see
+[LICENSE](LICENSE). The fork keeps that license and copyright, and the upstream credits in
+[THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
+
+Branch `volta`, based on upstream 72a7274. The upstream README follows below the line, unchanged; its requirements
+(Blackwell, CUDA 13) do not apply to this fork's Volta build.
+
+## Status
+
+Tested on:
 
 | Part | Detail |
 |---|---|
-| GPU | V100-SXM2 16 GB on a PCIe 3.0 x16 adapter (80 SMs, f16 HMMA only: no bf16/int8/fp4 MMA, `cp.async` or `ldmatrix`) |
-| CPU | i7-9700K, 6 cores given to the container, AVX2 only |
-| RAM | 54 GB container cap; DDR4-2666, 2 DIMMs per channel, ~35 GB/s measured read bandwidth |
+| GPU | one Tesla V100-SXM2 16 GB on a PCIe 3.0 x16 adapter (80 SMs, f16 HMMA only: no bf16/int8/fp4 MMA, `cp.async` or `ldmatrix`) |
+| CPU | i7-9700K, 6 cores available to the server, AVX2 only |
+| RAM | 54 GB cap (container limit); DDR4-2666, 2 DIMMs per channel, ~35 GB/s measured read bandwidth |
 | Toolchain | Debian 13, GCC 14, CMake 3.31, Ninja, CUDA 12.8 (cuBLAS 12 loaded at run time), driver 580 |
+
+Not tested:
+
+- V100 PCIe 16/32 GB and V100-SXM2 32 GB cards (expected to work; more VRAM changes expert placement, not the kernels).
+- More than one GPU.
+- Any model other than Qwen4-35B-A3B. Only the `qwen4exp` path is ported; other models will not build or run on sm_70.
+- Other Volta parts (Titan V, Quadro GV100) and Windows.
 
 ## Build
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70 -DBASALT_MODELS=qwen4exp
-cmake --build build -j2      # -j2: the container's 54 GB cap; the mmq objects alone take ~1.5 h
+cmake --build build -j2      # -j2 keeps peak RAM under 54 GB; the MMQ objects alone take ~1.5 h
 ```
 
 `CMAKE_CUDA_ARCHITECTURES=70` sets `BASALT_CUDA_CC=70` and `BASALT_VOLTA=1`, which turns off the FP4/FP8/TMA targets and
 selects the Volta kernels described below. Binaries land in `bin/`.
 
+## How to get the models
+
+The packs are the same `.basalt` files upstream uses; nothing Volta-specific is baked into them.
+
+- NVFP4 pack: download `Qwen4-35B-A3B-NVFP4.basalt` as described in upstream's
+  [Qwen4-35B-A3B model page](docs/models/qwen4-35b-a3b.md).
+- Packs from Unsloth's GGUFs (for example UD-Q6_K_XL): convert with `--compat-bf16`, taking the drafter and vision
+  sections from the NVFP4 pack. The general procedure is in [the `.basalt` file](docs/model-file.md) and
+  [the Qwen4 model file notes](docs/model-file/qwen4-35b-a3b.md):
+
+  ```sh
+  python3 tools/convert/convert.py --gguf <path-to-first-gguf-shard> --compat-bf16 \
+      --sections-from models/Qwen4-35B-A3B-NVFP4.basalt --out models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt
+  ```
+
 ## Serve
 
 ```sh
-BASALT_PLE_GGUF=/opt/llama-qwen4/models/engram-BF16.gguf \
+BASALT_PLE_GGUF=<path>/engram-BF16.gguf \
 bin/basalt serve models/Qwen4-35B-A3B-NVFP4.basalt --host 127.0.0.1 --port 8093 \
   --kv int8 --max-running 3 --max-context 262144 --drafter mtp --vision dynamic --ple-io direct
 ```
 
-- `BASALT_PLE_GGUF` swaps the pack's IQ4_NL n-gram (engram) table for the BF16 one that Strata uses, so both engines read
-  the same table.
+- `BASALT_PLE_GGUF` (optional, added by this fork) reads the n-gram (engram) table `per_layer_token_embd.weight` from a
+  GGUF instead of the pack's IQ4_NL copy. The benchmarks below use a BF16 table so that Basalt and Strata read the same
+  one. Leave it unset to use the pack's table.
 - `--ple-io direct` reads the ~10.7 GiB table from the SSD instead of locking it in RAM, which keeps the server under the
   54 GB cap.
-- `--kv int8` is the chosen KV cache. NVFP4 KV saves VRAM but costs +0.004-0.008 KLD upstream, so it is not used.
-- Q6 (`Qwen4-35B-A3B-UD-Q6_K_XL.basalt`, built with `tools/convert/convert.py --compat-bf16`) runs at `--max-running 2`.
+- `--kv int8` is the KV cache used for the results below. NVFP4 KV saves VRAM but costs +0.004-0.008 KLD upstream.
+- The Q6 pack (`Qwen4-35B-A3B-UD-Q6_K_XL.basalt`) runs at `--max-running 2` on 16 GB.
 
 ## What changed for Volta
 
@@ -58,16 +91,17 @@ kernel on the qwen4exp path got a Volta variant:
 - **Expert placement:** warm burst after long prompts (`BASALT_VOLTA_WARM_BURST`), 1 KB CPU-pool prefetch, and an optional
   PCIe expert tier (`BASALT_VOLTA_PCIE=1`, off by default).
 
-Numerics follow upstream Basalt. The one approved exception is f16 HMMA accumulation in the prefill hyper-connection,
-attention, BF16 GDN/router and expert GEMM kernels. It is allowed because GSM8K, the 230k needle and exact router top-k
+Numerics follow upstream Basalt. The one exception is f16 HMMA accumulation in the prefill hyper-connection,
+attention, BF16 GDN/router and expert GEMM kernels. It is kept because GSM8K, the 230k needle and exact router top-k
 all pass with it on.
 
 Kernel switches, for A/B runs: `BASALT_Q8_DP4A=1`, `BASALT_VOLTA_PF_Q6_HMMA=0`, `BASALT_VOLTA_UPMIX_HMMA=0` fall back to
 the earlier kernels.
 
-## Results against Strata (same box, same model, 2x256k unless noted)
+## Benchmarks against Strata (same card, same model, 2x256k unless noted)
 
-Strata is production: UD-Q4_K_XL GGUF, MTP, BF16 engram, `--kv k8v4`.
+As a reference point, the tables compare against Strata, a llama.cpp-family engine, on the same machine with the same
+model: UD-Q4_K_XL GGUF, MTP, BF16 engram, `--kv k8v4`.
 
 | tok/s | Strata | Basalt NVFP4, 2x256k | Basalt NVFP4, 3x256k | Basalt UD-Q6_K_XL, 2x256k |
 |---|---|---|---|---|
@@ -81,7 +115,7 @@ Strata is production: UD-Q4_K_XL GGUF, MTP, BF16 engram, `--kv k8v4`.
 | Vision prompt (q9) | 10.4 s | 6.9 s | - | ~11 s |
 | GSM8K, first 100 | 97 | 99-100 | 100 | 98-100 |
 
-Quality, 2026-12-19 (`/opt/quality-bench`, results in `volta/results/quality-*`):
+Quality, 2026-12-19 (results in `volta/results/quality-*`):
 
 | Bench | Strata | Basalt NVFP4, 3x256k | Basalt UD-Q6_K_XL |
 |---|---|---|---|
@@ -111,8 +145,10 @@ it separates the NVFP4 quant from the port.
 
 - `docs/volta-research.md`, `docs/volta-smoke.md`, `docs/volta-decode-plan.txt`, `docs/volta-compat-results.txt`: research
   notes, the first smoke test, the decode port plan and early parity results.
-- `volta/tools/`: smoke, accuracy (`acc8091.py`, `acc8093.py`), profiling and memory-guard scripts.
-- `volta/results/`: benchmark and quality logs.
+- `tests/volta/`: compat parity test and kernel harnesses.
+- `volta/tools/`: smoke, accuracy (`acc8091.py`, `acc8093.py`), profiling and memory-guard scripts. They were written for
+  the test machine; paths to external benchmark scripts and data are environment variables or placeholders.
+- `volta/results/`: benchmark and quality logs, with host-specific paths replaced by placeholders.
 
 ---
 

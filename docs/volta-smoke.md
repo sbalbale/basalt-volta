@@ -1,7 +1,7 @@
 # basalt-volta: first smoke test on the Tesla V100 (sm_70)
 
 Goal: get Qwen4-35B-A3B (NVFP4 pack) past startup and through a few greedy tokens on one V100-SXM2-16GB, on the most
-conservative paths. Host: ai-volta (10.1.1.107). The build is CUDA 12.8 in `build/` (`-DCMAKE_CUDA_ARCHITECTURES=70`,
+conservative paths. Host: the single-V100 test machine. The build is CUDA 12.8 in `build/` (`-DCMAKE_CUDA_ARCHITECTURES=70`,
 so `BASALT_CUDA_CC=70` and `BASALT_VOLTA=1`), with binaries in `bin/`. Stop anything else on the GPU first
 (`nvidia-smi` must show 0 MiB used), because the plan sizes the expert cache from the free VRAM at start.
 
@@ -12,7 +12,7 @@ keep `--ple-io direct`. It is the default: the ~10.7 GiB n-gram table is read fr
 ## 0. The card as the build sees it
 
 ```sh
-cd /opt/basalt-volta
+cd <basalt-volta>
 bin/basalt-device            # compute capability 7.0, SMs, VRAM (reads the device properties only)
 bin/basalt doctor --json     # driver CUDA 13.0 >= the build's 12; GPU 7.0 == build 7.0; cuBLAS 12.8 loads
 ```
@@ -20,7 +20,7 @@ bin/basalt doctor --json     # driver CUDA 13.0 >= the build's 12; GPU 7.0 == bu
 ## 1. One-shot engine, no server (the first real run)
 
 ```sh
-cd /opt/basalt-volta
+cd <basalt-volta>
 CUDA_VISIBLE_DEVICES=0 CUDA_LAUNCH_BLOCKING=1 \
 bin/basalt --model models/Qwen4-35B-A3B-NVFP4.basalt \
   --tokens 9707,11,1879,0 --max-new 8 --greedy \
@@ -59,7 +59,7 @@ Repeat step 1 with `--kv int8`. It takes 11.8 KB per token, and it is the format
 ## 3. The server, one slot
 
 ```sh
-cd /opt/basalt-volta
+cd <basalt-volta>
 CUDA_VISIBLE_DEVICES=0 bin/basalt serve models/Qwen4-35B-A3B-NVFP4.basalt --port 8090 \
   --spec 0 --max-context 8192 --kv int8 --max-running 1 --ple-io direct
 curl -s localhost:8090/v1/chat/completions -H 'Content-Type: application/json' \

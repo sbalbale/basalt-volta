@@ -1,7 +1,7 @@
 // compat_test.cu - standalone test of include/volta/volta_compat.cuh (basalt-volta) against CPU references written
 // from the PTX ISA (version 8.7 / 9.0 text; sections named below), independent of the header's own code.
 //
-//   nvcc -O2 -std=c++17 -arch=sm_70 -DBASALT_VOLTA -I/opt/basalt-volta/include -o compat_test compat_test.cu
+//   nvcc -O2 -std=c++17 -arch=sm_70 -DBASALT_VOLTA -I<basalt-volta>/include -o compat_test compat_test.cu
 //   ./compat_test [group]      group: mma ldm cpasync cvt reduce mbar mbarpipe latent proposed  (default: all)
 //
 // PTX ISA sections used (titles; numbering per PTX ISA 8.7):

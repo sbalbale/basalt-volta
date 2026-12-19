@@ -218,7 +218,7 @@ Quality classes:
      Prefer a spec of 6-8 and CUDA graphs for each window size (Strata graphs 1/2/3/4/6).
   j. The drafter path (window_gemm, MTP head subset) is DRF.
      A cheaper Volta drafter (f16 accumulation, Q4_0 subset head as Strata does: 44.5 vs 64.9 MiB per step) does not change verified output.
-     Flag it for Sean's decision, since the rule list rejects f16 accumulation in general.
+     Flag it for the maintainer's decision, since the rule list rejects f16 accumulation in general.
   k. Do not port the L2 prefetch, createpolicy or TMA multicast. Drop them (BE).
      TMA's purpose (async bulk copies) is better served on Volta by LDG.128 into registers with software double buffering than by the emulated mbarrier + bulk_g2s (single-thread synchronous copy).
      Every kernel on the emulated mbarrier path serializes its loads through one thread.

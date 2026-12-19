@@ -1,7 +1,7 @@
 # accuracy probe: greedy outputs for 20 fixed prompts + GSM8K first N (thinking off). usage: acc.py <tag> [N]
 import json, re, sys, time, urllib.request
 URL, KEY, MODEL = 'http://127.0.0.1:8103/v1/chat/completions', 'x', 'qwen4-35b-a3b'
-D = '/opt/strata-main/test/acc'
+D = 'acc'
 def chat(msg, mt):
     body = {'model': MODEL, 'messages': [{'role': 'user', 'content': msg}], 'max_tokens': mt, 'temperature': 0,
             'top_k': 1, 'top_p': 1, 'reasoning_effort': 'none', 'stream': False}
@@ -33,5 +33,5 @@ for q in qs:
     hit = pred is not None and abs(float(pred) - float(gold)) < 1e-6
     ok += hit; out['gsm'].append({'pred': pred, 'gold': gold, 'ok': hit})
 out['gsm_acc'] = ok / len(qs); out['secs'] = round(time.time() - t0)
-json.dump(out, open(f"/opt/basalt-volta-lab/draft/out-{tag}.json", 'w'), indent=1)
+json.dump(out, open(f"/tmp/basalt-volta-lab/draft/out-{tag}.json", 'w'), indent=1)
 print(tag, 'gsm8k', f'{ok}/{len(qs)}', 'secs', out['secs'])

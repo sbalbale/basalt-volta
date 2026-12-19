@@ -1,16 +1,16 @@
 basalt-volta compat-layer test results (2026-12-18)
 =====================================================
-Files (all in /opt/basalt-volta-lab/):
-  compat_test.cu            the test (GPU build: nvcc -O2 -std=c++17 -arch=sm_70 -DBASALT_VOLTA -I/opt/basalt-volta/include)
+Files (all in <lab>/):
+  compat_test.cu            the test (GPU build: nvcc -O2 -std=c++17 -arch=sm_70 -DBASALT_VOLTA -I<basalt-volta>/include)
   compat_test               GPU binary (built; NOT run, see "GPU run" below)
   host_sim.h                CPU SIMT harness: 1 OS thread per CUDA thread, warp shuffles meet at a std::barrier
   tools/xform_header.pl     copies the real header for the harness, replacing only its asm primitives
                             (ld/st.shared, dp4a, %laneid); fails if any other asm is left
   compat_test_host          CPU run of the same test file against the current header (hostsim/volta/)
   compat_test_host_patched  CPU run against the patched header (hostsim_patched/volta/)
-  patched/volta/volta_compat.cuh, volta_compat.fix.diff   proposed fixes (header NOT changed in /opt/basalt-volta)
+  patched/volta/volta_compat.cuh, volta_compat.fix.diff   proposed fixes (header NOT changed in <basalt-volta>)
   run: ./compat_test_host [mma|ldm|cpasync|cvt|reduce|mbar|latent|proposed|all]
-  rebuild CPU run: perl tools/xform_header.pl /opt/basalt-volta/include/volta/volta_compat.cuh hostsim/volta/volta_compat.cuh
+  rebuild CPU run: perl tools/xform_header.pl <basalt-volta>/include/volta/volta_compat.cuh hostsim/volta/volta_compat.cuh
      g++ -std=c++20 -O1 -no-pie -fno-pie -w -DBASALT_VOLTA -DVOLTA_HOST_SIM -I/usr/local/cuda-12.8/include -Ihostsim \
          -include host_sim.h -x c++ compat_test.cu -o compat_test_host -lpthread
 

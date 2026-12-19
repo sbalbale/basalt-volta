@@ -1,4 +1,4 @@
-== p33-q4-3x model=/opt/basalt-volta/models/Qwen4-35B-A3B-NVFP4.basalt slots=3 bin=15a1f9f705fa Sat Dec 19 09:07:16 UTC 2026
+== p33-q4-3x model=<basalt-volta>/models/Qwen4-35B-A3B-NVFP4.basalt slots=3 bin=15a1f9f705fa Sat Dec 19 09:07:16 UTC 2026
 OUT: 'The capital of France is Paris.'
 USAGE: {'prompt_tokens': 35, 'completion_tokens': 8, 'total_tokens': 43, 'prompt_tokens_details': {'cached_tokens': 0}, 'completion_tokens_details': {'reasoning_tokens': 0}} {'cache_n': 0, 'prompt_n': 35, 'prompt_ms': 123.9, 'prompt_per_token_ms': 3.54, 'prompt_per_second': 282.5, 'predicted_n': 8, 'predicted_ms': 51.6, 'predicted_per_token_ms': 6.45, 'predicted_per_second': 155.0, 'read_ms': 123.7, 'read_per_second': 282.9, 'decode_windows': 3, 'decode_window_tokens': 8, 'draft_n': 7, 'draft_n_accepted': 6}
 OUT: '# Fibonacci Function in Python\n\nHere are a few approaches to compute the n-th Fibonacci number:\n\n## 1. Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    """Return the n-th Fibonacci number (0-indexed)."""\n    if n < 0'
@@ -20,7 +20,7 @@ alive
 [server] placed   ram 17.4GiB 11.6s
 [server] loaded   31.4GiB 13.1s  cuda0=14.0GiB ram=17.4GiB
 [server] kv       0.2/9.2GiB cuda0 elastic slots=3 ceiling=786432
-/opt/strata-main/test/results/basalt-20261219-090741.txt
+<strata>/test/results/basalt-20261219-090741.txt
 decode {"prompt_n": 48, "ttft": 0.16, "pp_tps": 302.6, "gen_n": 512, "tg_tps": 126.0, "wall": 4.2, "srv_pp": 327.4, "srv_tg": 126.3, "draft_acc": [232
 decode {"prompt_n": 48, "ttft": 0.05, "pp_tps": 996.0, "gen_n": 512, "tg_tps": 124.1, "wall": 4.2, "srv_pp": 140.4, "srv_tg": 124.1, "draft_acc": [216
 prefill {"prompt_n": 17382, "ttft": 4.68, "pp_tps": 3710.5, "gen_n": 16, "tg_tps": 100.8, "wall": 4.8, "srv_pp": 3744.4, "srv_tg": 110.0, "draft_acc":

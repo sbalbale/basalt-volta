@@ -20,7 +20,7 @@ alive
 [server] placed   ram 17.4GiB 11.9s
 [server] loaded   31.4GiB 14.2s  cuda0=14.0GiB ram=17.4GiB
 [server] kv       0.2/6.2GiB cuda0 elastic slots=2 ceiling=524288
-/opt/strata-main/test/results/basalt-20261219-052152.txt
+<strata>/test/results/basalt-20261219-052152.txt
 decode {"prompt_n": 48, "ttft": 0.17, "pp_tps": 276.5, "gen_n": 512, "tg_tps": 121.5, "wall": 4.4, "srv_pp": 298.9, "srv_tg": 121.5, "draft_acc": [225
 decode {"prompt_n": 48, "ttft": 0.04, "pp_tps": 1084.5, "gen_n": 512, "tg_tps": 125.0, "wall": 4.1, "srv_pp": 160.3, "srv_tg": 125.0, "draft_acc": [22
 prefill {"prompt_n": 17382, "ttft": 4.77, "pp_tps": 3641.6, "gen_n": 16, "tg_tps": 114.0, "wall": 4.9, "srv_pp": 3674.7, "srv_tg": 124.8, "draft_acc":
