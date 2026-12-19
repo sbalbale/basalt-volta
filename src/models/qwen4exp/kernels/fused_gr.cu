@@ -78,6 +78,41 @@ static void a3b_read(const FusedGrArgs& a, void* stream) {
 static void a3b_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                            int stamp_i0) {
     if (n_tok <= 0 || !hc_fp8_mix_has(a[0].w_down)) return q4_a3b::fused_gr_read_multi(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
+#ifdef BASALT_VOLTA
+    // basalt-volta: the fused read (98 KB of shared memory) does not fit sm_70, so verify windows come here; rows laid
+    // out back to back are one FP8 read of the window (the stream route at <= 2 tokens, else the encoded route)
+    if (n_tok > 1) {
+        constexpr int H = 2048, HC = 4;
+        bool contiguous = a[0].R_out == nullptr || a[0].R_out == a[0].R;
+        for (int t = 1; t < n_tok && contiguous; ++t)
+            contiguous = a[t].R == a[0].R + (size_t) t * HC * H && (a[t].R_out == nullptr || a[t].R_out == a[t].R) &&
+                         a[t].bo_prev == a[0].bo_prev + (size_t) t * H && a[t].inj_prev == a[0].inj_prev + (size_t) t * HC &&
+                         a[t].inject_out == a[0].inject_out + (size_t) t * HC && a[t].mixed == a[0].mixed + (size_t) t * H &&
+                         a[t].apply == a[0].apply && a[t].w_down == a[0].w_down;
+        if (contiguous) {
+            HcFusedArgs h;
+            h.T = n_tok;
+            h.n_embd = H;
+            h.R = a[0].R;
+            h.R_out = const_cast<float*>(a[0].R);
+            h.apply = a[0].apply;
+            h.bo_prev = a[0].bo_prev;
+            h.inj_prev = a[0].inj_prev;
+            h.w_norm = a[0].w_norm;
+            h.w_down = a[0].w_down;
+            h.w_up = a[0].w_up;
+            h.w_inject = a[0].w_inject;
+            h.eps = a[0].eps;
+            h.inject_out = a[0].inject_out;
+            h.mixed = a[0].mixed;
+            if (!hc_fp8_mix_read(h, stream)) {
+                basalt::log::error("basalt", "fused_gr_read: the FP8 read refused its arguments");
+                std::exit(1);
+            }
+            return;
+        }
+    }
+#endif
     for (int t = 0; t < n_tok; ++t) a3b_fp8_read(a[t], stream);
 }
 
