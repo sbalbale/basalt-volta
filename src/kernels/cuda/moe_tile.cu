@@ -454,28 +454,33 @@ namespace vx {
 constexpr int kTT = 8;          // entries a tile (the planner's tiles of 8)
 constexpr int kWarps = 4;
 constexpr int kChW = 4;         // channels a warp
-constexpr int kTP = 2;          // entries a pass (registers: the passes reread the rows from cache)
+constexpr int kTP = 8;          // entries a pass (a tile's entries in one pass over the rows)
 constexpr int kChB = kWarps * kChW;
 
-// a sub-block's 4 chain partials for NT tokens: codes (two words, bytes j = 0..7), scale byte, activations a[t] (8 words)
+// a sub-block's 4 chain partials for the n entries: codes (two words, bytes j = 0..7), scale byte; entry t's 8 activation
+// words at xr[t] + off, loaded as they are used (the weights decoded once for every entry)
 template<int NT>
-__device__ __forceinline__ void sub_dot(uint32_t c0, uint32_t c1, uint32_t sb, const uint4 (&a)[NT][2], int n, float (&acc)[NT][4]) {
+__device__ __forceinline__ void sub_dot(uint32_t c0, uint32_t c1, uint32_t sb, const uint16_t* const (&xr)[NT], int off, int n,
+                                        float (&acc)[NT][4]) {
     const uint32_t s2 = xt::ue4m3_f16x2(sb);
-    uint32_t d[8];
+    float2 wf[8];
     {
         uint32_t lo[4], hi[4];
         e2m1x8_f16x2(c0, lo);
         e2m1x8_f16x2(c1, hi);
 #pragma unroll
-        for (int j = 0; j < 4; ++j) { d[j] = xt::hmul2_u(lo[j], s2); d[4 + j] = xt::hmul2_u(hi[j], s2); }
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t dl = xt::hmul2_u(lo[j], s2), dh = xt::hmul2_u(hi[j], s2);
+            wf[j] = __half22float2(*reinterpret_cast<const __half2*>(&dl));
+            wf[4 + j] = __half22float2(*reinterpret_cast<const __half2*>(&dh));
+        }
     }
-    float2 wf[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) wf[j] = __half22float2(*reinterpret_cast<const __half2*>(&d[j]));
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
         if (t >= n) break;
-        const uint32_t xw[8] = {a[t][0].x, a[t][0].y, a[t][0].z, a[t][0].w, a[t][1].x, a[t][1].y, a[t][1].z, a[t][1].w};
+        const uint4* ap = reinterpret_cast<const uint4*>(xr[t] + off);
+        const uint4 a0 = __ldg(ap), a1 = __ldg(ap + 1);
+        const uint32_t xw[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const float2 xf = __half22float2(*reinterpret_cast<const __half2*>(&xw[j]));
@@ -499,15 +504,7 @@ __device__ __forceinline__ void row_dot(const uint8_t* row, const uint16_t* cons
         const uint32_t sb = __ldg(blk + c);
         const uint32_t c0 = __ldg(reinterpret_cast<const uint32_t*>(blk + 4 + 8 * c));
         const uint32_t c1 = __ldg(reinterpret_cast<const uint32_t*>(blk + 8 + 8 * c));
-        uint4 a[NT][2];
-#pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            if (t >= n) break;
-            const uint4* ap = reinterpret_cast<const uint4*>(xr[t] + b * 64 + 16 * c);
-            a[t][0] = __ldg(ap);
-            a[t][1] = __ldg(ap + 1);
-        }
-        sub_dot<NT>(c0, c1, sb, a, n, acc);
+        sub_dot<NT>(c0, c1, sb, xr, b * 64 + 16 * c, n, acc);
     }
 }
 __device__ __forceinline__ float warp_sum(float v) {
