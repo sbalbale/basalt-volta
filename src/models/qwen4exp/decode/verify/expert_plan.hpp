@@ -33,8 +33,9 @@ struct DecMoe {
     // basalt-volta PCIe tier (dec_moe_pcie.cuh): BASALT_VOLTA_PCIE=1 on, =test the bitwise check, unset off
     int pcie_mode = 0;                                   ///< 0 off, 1 the bus takes a share of the misses, 2 test
     unsigned long long* pcie_src = nullptr;              ///< device [n_layers * n_expert] host alias or 0
-    basalt::kernels::DmPcieParams* h_ppar = nullptr;     ///< mapped: the split's parameters
-    basalt::kernels::DmPcieParams* m_ppar = nullptr;
+    basalt::kernels::DmPcieParams* m_ppar = nullptr;     ///< device: the split's parameters
+    void* pcie_scr = nullptr;                            ///< device: the side stream's grouped-call scratch (as hit_scratch_)
+    uint16_t* pcie_xh = nullptr;                         ///< device: its tiles' f16 rows (as xh16_), inside pcie_scr
     basalt::kernels::DmPcie* pcie = nullptr;             ///< device: the layer's PCIe groups
     float* pcie_rows = nullptr;                          ///< device: the test's staged rows (window entries x n_embd)
     unsigned long long* pcie_ctr = nullptr;              ///< device: the test's counters

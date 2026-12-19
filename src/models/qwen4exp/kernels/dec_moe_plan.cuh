@@ -175,8 +175,8 @@ __device__ void dm_pcie_pick(const DmRouteArgs& a, const int32_t* ids, int32_t* 
     __shared__ int s_cap, s_minm, s_m, s_nbus;
     __shared__ float s_c, s_b, s_f;
     const int n = a.n_tok * a.k;
-    if (tid == 0) {   // one read of the live parameters for the whole block
-        const volatile DmPcieParams* p = a.pcie_par;
+    if (tid == 0) {   // one read of the parameters for the whole block
+        const DmPcieParams* p = a.pcie_par;
         s_cap = p->test ? 0 : min(p->cap, 64);
         s_minm = p->min_miss;
         s_c = p->cpu_us; s_b = p->bus_us; s_f = p->fix_us;

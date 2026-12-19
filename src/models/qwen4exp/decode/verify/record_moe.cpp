@@ -71,17 +71,19 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     // or company (expert_tile.cuh), so the same entry gives the same row on every path below
     const int tty = v_.tile_type(l);
     auto tiles = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, const int32_t* gd,
-                     const int32_t* gt, float* dst_buf) {
+                     const int32_t* gt, float* dst_buf, cudaStream_t ts = nullptr, void* tscr = nullptr,
+                     uint16_t* txh = nullptr) {
         const auto& f = lay.fmt[(size_t) l];
+        const cudaStream_t s = ts != nullptr ? ts : cs;   // basalt-volta: the PCIe tier's groups run on its side stream
         basalt::kernels::moe::Experts ex;
         ex.n_expert = (int) g.n_expert;
         ex.hidden = (int) f.n_embd;
         ex.ff = (int) f.n_ff;
         ex.type = tty;
         const basalt::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K};
-        uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
-        basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
-        basalt::kernels::moe::down_tile(ex, tp, h16, dst_buf, cs);
+        uint16_t* h16 = static_cast<uint16_t*>(tscr != nullptr ? tscr : v_.hit_scratch_);
+        basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, txh != nullptr ? txh : v_.xh16_, h16, s);
+        basalt::kernels::moe::down_tile(ex, tp, h16, dst_buf, s);
     };
     if (dm) {   // CUDA0's entries straight into their parts rows; the other tiers are read by the combine
         stamp(l, 19);
@@ -93,8 +95,9 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         DmPlan* P = v_.dm_->plan;
         // basalt-volta PCIe tier: the route's kind-1 entries (test: the resident experts once more), planned over the
         // staging slots and their blobs brought over the link, then the VRAM tier's own kernels on them (CUDA0's rows'
-        // bits).  With the overlap the plan and the copies run on a side stream from here (the route's kinds are in:
-        // its launch precedes this one on cs), beside CUDA0's VRAM groups; else after them on cs.
+        // bits).  With the overlap the plan, the copies and the staged groups (own scratch, their own parts rows) run
+        // on a side stream from here (the route's kinds are in: its launch precedes this one on cs), beside CUDA0's
+        // VRAM groups and the CPU pool, and cs only waits for them before the combine; else after them on cs.
         DecMoe& dmr = *v_.dm_;
         const bool pcie = dmr.pcie_mode != 0 && v8_layer_descs == nullptr;
         const long long pcie_bb = (long long) lay.blob_bytes(l);
@@ -104,11 +107,19 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                               v_.staging_, pcie_bb, dmr.pcie, s);
             dec_moe_pcie_fetch(dmr.pcie, v_.staging_, pcie_bb, blocks, s);
         };
-        const bool pcie_early = pcie && dmr.pcie_s != nullptr && !glue_on && !v_.prof_on_;
+        const bool pcie_early = pcie && dmr.pcie_s != nullptr && dmr.pcie_scr != nullptr && !glue_on && !v_.prof_on_;
+        const bool pcie_test = dmr.pcie_mode == 2;
+        float* pcie_out = pcie_test ? dmr.pcie_rows : parts_out;
         if (pcie_early) {
             cudaEventRecord(dmr.pcie_fork, cs);
             cudaStreamWaitEvent(dmr.pcie_s, dmr.pcie_fork, 0);
             pcie_stage(dmr.pcie_s, dmr.pcie_blocks);
+            DmPcie* pc = dmr.pcie;
+            PdlScope pp(false);
+            if (tty != 0) tiles(pc->ptr, pc->start, pc->counts, pc->dst, pc->tok, pcie_out, dmr.pcie_s, dmr.pcie_scr,
+                                dmr.pcie_xh);
+            else native_expert_grouped(L, pc->ptr, pc->start, pc->counts, pc->dst, pc->tok, cap, cap, gx, dmr.pcie_scr,
+                                       pcie_out, dmr.pcie_s);   // (the VRAM call's launch shape)
             cudaEventRecord(dmr.pcie_join, dmr.pcie_s);
         }
         if (tty != 0) {   // MXFP8: CUDA0's groups (P->counts[0]) on the tiles, from the layer input's float rows
@@ -143,16 +154,18 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             }
         }
         if (pcie) {
-            const bool test = dmr.pcie_mode == 2;
             DmPcie* pc = dmr.pcie;
-            if (pcie_early) cudaStreamWaitEvent(cs, dmr.pcie_join, 0);
-            else pcie_stage(cs, 160);
+            if (pcie_early) {
+                cudaStreamWaitEvent(cs, dmr.pcie_join, 0);
+            } else {
+                pcie_stage(cs, 160);
+                PdlScope pp(false);
+                if (tty != 0) tiles(pc->ptr, pc->start, pc->counts, pc->dst, pc->tok, pcie_out);
+                else native_expert_grouped(L, pc->ptr, pc->start, pc->counts, pc->dst, pc->tok, cap, cap, gx,
+                                           v_.hit_scratch_, pcie_out, cs);   // (the VRAM call's launch shape)
+            }
             PdlScope pp(false);
-            float* rows = test ? dmr.pcie_rows : parts_out;
-            if (tty != 0) tiles(pc->ptr, pc->start, pc->counts, pc->dst, pc->tok, rows);
-            else native_expert_grouped(L, pc->ptr, pc->start, pc->counts, pc->dst, pc->tok, cap, cap, gx, v_.hit_scratch_,
-                                       rows, cs);   // (the VRAM call's launch shape)
-            if (test) dec_moe_pcie_compare(pc, parts_out, rows, (int) N, dmr.pcie_ctr, cs);
+            if (pcie_test) dec_moe_pcie_compare(pc, parts_out, pcie_out, (int) N, dmr.pcie_ctr, cs);
         }
         stamp(l, 20);
         stamp(l, 21);

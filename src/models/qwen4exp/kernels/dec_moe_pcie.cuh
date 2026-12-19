@@ -31,7 +31,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_pcie_plan_kernel(const int32_t*
     __shared__ int s_test, s_cap, s_nb;
     const int tid = threadIdx.x;
     if (tid == 0) {
-        const volatile DmPcieParams* p = par;
+        const DmPcieParams* p = par;
         s_test = p->test;
         s_cap = min(p->cap, kDmPcieMaxBlobs);
         s_nb = 0;

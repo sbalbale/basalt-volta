@@ -19,6 +19,7 @@
 #include "basalt/core/route_report.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <cmath>
@@ -98,8 +99,7 @@ static bool dm_pcie_init(DecMoe& d, ExpertSource* src, const ModelGeometry& g, i
     const double blob = (double) lay.blob_bytes(0);
     const bool ok = cudaMalloc((void**) &d.pcie_src, (size_t) LE * 8) == cudaSuccess &&
                     basalt::core::device_copy(d.pcie_src, tab.data(), (size_t) LE * 8, cudaMemcpyHostToDevice) == cudaSuccess &&
-                    cudaHostAlloc((void**) &d.h_ppar, sizeof(basalt::kernels::DmPcieParams), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
-                    cudaHostGetDevicePointer((void**) &d.m_ppar, d.h_ppar, 0) == cudaSuccess &&
+                    cudaMalloc((void**) &d.m_ppar, sizeof(basalt::kernels::DmPcieParams)) == cudaSuccess &&
                     cudaMalloc((void**) &d.pcie, sizeof(basalt::kernels::DmPcie)) == cudaSuccess &&
                     cudaMemset(d.pcie, 0, sizeof(basalt::kernels::DmPcie)) == cudaSuccess &&
                     cudaMalloc((void**) &d.pcie_ctr, 64) == cudaSuccess && cudaMemset(d.pcie_ctr, 0, 64) == cudaSuccess &&
@@ -117,6 +117,19 @@ static bool dm_pcie_init(DecMoe& d, ExpertSource* src, const ModelGeometry& g, i
             return false;
         }
         d.pcie_blocks = (int) std::clamp(env_num("BASALT_VOLTA_PCIE_BLOCKS", 16.0), 1.0, 640.0);
+        // the staged groups run there too, so their own scratch (sized as lifecycle.cpp sizes hit_scratch_)
+        uint64_t scr = basalt::kernels::native_expert_scratch_bytes(entries, g.n_ff);
+        for (const auto& f : lay.fmt)
+            scr = std::max<uint64_t>(scr, basalt::kernels::native_expert_scratch_bytes(
+                basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff), entries));
+        scr = std::max<uint64_t>(scr, basalt::kernels::moe_hit_grouped_scratch_bytes(entries, g.n_embd, g.n_ff));
+        scr = (scr + 255) & ~255ull;
+        if (cudaMalloc(&d.pcie_scr, (size_t) scr + (size_t) entries * (size_t) g.n_embd * 2) != cudaSuccess) {
+            cudaGetLastError();
+            err = "verify: PCIe tier scratch";
+            return false;
+        }
+        d.pcie_xh = (uint16_t*) ((uint8_t*) d.pcie_scr + scr);
     }
     basalt::kernels::DmPcieParams p;
     p.cap = (int) std::clamp(env_num("BASALT_VOLTA_PCIE_CAP", 8.0), 0.0, (double) std::min<int64_t>(slots, 64));
@@ -125,7 +138,12 @@ static bool dm_pcie_init(DecMoe& d, ExpertSource* src, const ModelGeometry& g, i
     p.fix_us = (float) env_num("BASALT_VOLTA_PCIE_FIX_US", overlap ? 20.0 : 80.0);
     p.min_miss = (int) env_num("BASALT_VOLTA_PCIE_MIN_MISS", 0.0);
     p.test = d.pcie_mode == 2;
-    *d.h_ppar = p;
+    // device memory, not mapped: every route block reads them, and a mapped read there cost ~130 us a layer (nsys)
+    if (basalt::core::device_copy(d.m_ppar, &p, sizeof p, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaGetLastError();
+        err = "verify: PCIe tier parameters";
+        return false;
+    }
     basalt::log::info("basalt verify", "PCIe tier %s: %lld of %lld experts have a host alias; up to %d blobs a layer, "
                       "cpu %.0f us / bus %.0f us / fix %.0f us an expert, min %d misses, copies %s",
                       d.pcie_mode == 2 ? "TEST (resident experts staged and compared, no share)" : "on",
@@ -392,12 +410,11 @@ void Verifier::dm_free() {
     for (void* p : {(void*) d->res0, (void*) d->res1, (void*) d->plan, (void*) d->ctr, (void*) d->slot_off, d->vscr,
                     (void*) d->vsync, d->xq_pub, (void*) d->wstat,
                     (void*) d->ptab0, (void*) d->pub, (void*) d->cseen, (void*) d->landed,
-                    (void*) d->route_counts, (void*) d->pcie_src, (void*) d->pcie, (void*) d->pcie_rows,
+                    (void*) d->route_counts, (void*) d->pcie_src, (void*) d->m_ppar, d->pcie_scr, (void*) d->pcie, (void*) d->pcie_rows,
                     (void*) d->pcie_ctr})
         if (p) cudaFree(p);
     if (d->pin) cudaFreeHost(d->pin);
     if (d->landed_pin) cudaFreeHost(d->landed_pin);
-    if (d->h_ppar) cudaFreeHost(d->h_ppar);
     if (d->pcie_s) { cudaStreamSynchronize(d->pcie_s); cudaStreamDestroy(d->pcie_s); }
     if (d->pcie_fork) cudaEventDestroy(d->pcie_fork);
     if (d->pcie_join) cudaEventDestroy(d->pcie_join);
