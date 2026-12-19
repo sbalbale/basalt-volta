@@ -28,6 +28,9 @@
 #include "qsa_select_topk.cuh"
 #include "qsa_select_seg.cuh"
 #include "qsa_select_cluster.cuh"
+#ifdef BASALT_VOLTA   // basalt-volta: the register-tiled SIMT prompt scorer (bit-exact with block_scores_kernel)
+#include "qsa_select_volta.cuh"
+#endif   // basalt-volta
 #include "qsa_select_entry.cuh"
 #include "qsa_select_two_pass.cuh"
 

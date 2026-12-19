@@ -136,6 +136,9 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
 #include "qsa_prompt_union_tile.cuh"
 #include "qsa_prompt_union_split_d.cuh"
 #include "qsa_prompt_union_nvfp4.cuh"
+#ifdef BASALT_VOLTA   // basalt-volta: union_attn_kernel on native m8n8k4
+#include "qsa_prompt_union_hmma.cuh"
+#endif   // basalt-volta
 
 namespace basalt::kernels {
 namespace {
@@ -174,6 +177,24 @@ bool union_attn_ready() {
     }
     return true;
 }
+#ifdef BASALT_VOLTA   // basalt-volta
+template <bool Q8, bool GATE, bool BF>
+bool union_attn_hmma_ready() {
+    static std::atomic<bool> attr[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) return false;
+    if (!attr[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(union_attn_hmma_kernel<Q8, GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int) sizeof(UnionHmmaSmem<Q8>)) != cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        attr[dev].store(true, std::memory_order_release);
+    }
+    return true;
+}
+#endif   // basalt-volta
 template <bool GATE, bool BF>
 bool split_d_nvfp4_ready() {
     static std::atomic<bool> attr[64];
@@ -229,6 +250,15 @@ bool launch_split_d(const void* q, const QsaAttnPools& pools, const int32_t* ids
 template <bool Q8, bool GATE, bool BF>
 bool launch_attn(const void* q, const QsaAttnPools& pools, const UnionTile* tiles, int groups, int64_t n_q,
                  const QsaShapes& s, float* attn, const void* qf, uint16_t* o16, RowQ rq, cudaStream_t st) {
+#ifdef BASALT_VOLTA   // basalt-volta: the native m8n8k4 kernel unless BASALT_VOLTA_UNION_EMU=1 (the emulated sm_80 one)
+    static const bool emu = [] { const char* e = std::getenv("BASALT_VOLTA_UNION_EMU"); return e && std::atoi(e) != 0; }();
+    if (!emu && union_attn_hmma_ready<Q8, GATE, BF>()) {
+        union_attn_hmma_kernel<Q8, GATE, BF><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256,
+                                               sizeof(UnionHmmaSmem<Q8>), st>>>(q, pools, tiles, (int) n_q, (int) s.n_head_kv,
+                                                                               (int) s.page_size, attn, qf, o16, rq);
+        return true;
+    }
+#endif   // basalt-volta
     if (!union_attn_ready<Q8, GATE, BF>()) return false;
     const int bytes = (int) sizeof(UnionSmem<Q8>);
     union_attn_kernel<Q8, GATE, BF><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, bytes, st>>>(
@@ -321,6 +351,9 @@ void qsa_prompt_union_warm() {
     (void) cudaGetLastError();
     // the int8 and NVFP4 KV gated kernels: their first call otherwise loads them inside the first prompt
     (void) union_attn_ready<true, true, true>();
+#ifdef BASALT_VOLTA   // basalt-volta
+    (void) union_attn_hmma_ready<true, true, true>();
+#endif   // basalt-volta
     (void) split_d_ready<true, true, true>();
     (void) split_d_nvfp4_ready<true, true>();
 }

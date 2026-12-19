@@ -65,6 +65,13 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
         return;
     }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+#ifdef BASALT_VOLTA   // basalt-volta: the same scores bit for bit, the key and query rows staged once a 32 x 128 tile
+    if (sv_scores_launch(pooled, pooled_stride, dead, q_idx, steps, nq, max_blocks, reach, scores, (cudaStream_t) stream)) {
+        const cudaError_t ev = cudaGetLastError();
+        if (ev != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores (volta): %s", cudaGetErrorString(ev)); core::end_engine(1); }
+        return;
+    }
+#endif   // basalt-volta
     const dim3 grid((unsigned) ((reach + SCORE_WARPS - 1) / SCORE_WARPS), (unsigned) nq);
     block_scores_kernel<<<grid, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, pooled_stride, dead, q_idx, steps, max_blocks,
                                                                               scores);
