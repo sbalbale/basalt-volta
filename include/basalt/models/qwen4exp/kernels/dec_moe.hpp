@@ -38,9 +38,11 @@ struct DmPlan {
     int32_t start[kDmCap + 1];
     int32_t dst[kDmCap];
     int32_t tok[kDmCap];
-    int32_t kind[kDmCap];            ///< 0 CUDA0's VRAM tier, 2 + the peers, -1 the CPU pool
+    int32_t kind[kDmCap];            ///< 0 CUDA0's VRAM tier, 1 its PCIe share (basalt-volta), 2 + the peers, -1 the CPU pool
     unsigned long long ptr[kDmCap];
 };
+
+struct DmPcieParams;   // basalt-volta PCIe tier (below)
 
 struct DmRouteArgs {
     const int32_t* ids = nullptr;    ///< device: n_tok * k routed experts
@@ -87,7 +89,44 @@ struct DmRouteArgs {
     /// for the layer's next window
     unsigned int* pub_ctr = nullptr;
     unsigned int pub_target = 0;
+    /// basalt-volta PCIe tier: this layer's [n_expert] device aliases of the pinned host copies (0: none) and the
+    /// split's live parameters (mapped).  Null: no PCIe share, every miss is the CPU pool's (upstream's tail).
+    const unsigned long long* pcie_src = nullptr;
+    const DmPcieParams* pcie_par = nullptr;
 };
+
+/// basalt-volta PCIe tier: the split of a layer's missed experts between the CPU pool and the bus, decided on the
+/// device per window.  A missed expert either runs on the pool (cpu_us, the pool's streaming time per expert) or is
+/// copied over PCIe into a VRAM staging slot (bus_us per blob, after fix_us of the card's own VRAM work) and computed
+/// there by the VRAM tier's kernels; the bus takes the n experts with the most rows that minimise
+/// max(cpu_us (m - n), fix_us + bus_us n), at most `cap`.  Mapped host memory: the host may retune it live.
+struct DmPcieParams {
+    float cpu_us = 85.0f, bus_us = 210.0f, fix_us = 40.0f;
+    int cap = 0;         ///< staging slots (0: off)
+    int test = 0;        ///< 1: also stage up to cap VRAM-resident experts and compare their rows bitwise (no kind change)
+    int min_miss = 0;    ///< no bus share below this many distinct misses in the layer
+    int pad[2] = {};
+};
+/// The PCIe groups of one layer (built on the device from the plan's kinds): native_expert_grouped's lists over the
+/// staging slots, and each slot's source alias.
+struct DmPcie {
+    int32_t counts[4];               ///< [0] groups, [1] entries, [2] blobs, [3] test: rows compared
+    int32_t start[kDmCap + 1];
+    int32_t dst[kDmCap];
+    int32_t tok[kDmCap];
+    unsigned long long ptr[kDmCap];  ///< the group's staging slot
+    unsigned long long src[kDmCap];  ///< blob b's host alias
+};
+/// Plan the layer's PCIe groups from plan->kind (kind 1), or with par->test the first cap VRAM entries' experts.
+void dec_moe_pcie_plan(const int32_t* ids, const DmPlan* plan, int n_tok, int k, int n_expert,
+                       const unsigned long long* src_tab, const DmPcieParams* par, uint8_t* staging, long long blob,
+                       DmPcie* out, void* stream);
+/// Copy the planned blobs from their host aliases into the staging slots (SM loads over the link, `blocks` blocks).
+void dec_moe_pcie_fetch(const DmPcie* pc, uint8_t* staging, long long blob, int blocks, void* stream);
+/// par->test: compare the staged rows (test_rows) with the VRAM tier's (rows) bitwise; ctr[0] += rows compared,
+/// [1] += rows that differ, [2] += values that differ.
+void dec_moe_pcie_compare(const DmPcie* pc, const float* rows, const float* test_rows, int n_embd,
+                          unsigned long long* ctr, void* stream);
 /// Blocks dec_moe_route launches for `n_tok` rows (the arrival counter advances by this much).
 int dec_moe_route_blocks(int n_tok, int n_embd);
 void dec_moe_route(const DmRouteArgs& a, void* stream);

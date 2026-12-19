@@ -430,6 +430,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         ra.stats = v_.dm_->wstat;
         ra.peer_cap = 0;
         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
+        if (v_.dm_->pcie_mode == 1) {   // basalt-volta: the bus's share of the misses (dm_pcie_pick)
+            ra.pcie_src = v_.dm_->pcie_src + l * g.n_expert;
+            ra.pcie_par = v_.dm_->m_ppar;
+        }
         PdlScope pr(false);   // after the router's kernel: a plain launch
         if (glue_on) {   // the ring's work inside post's gate/up launch, released by the read's counts
             glue_ring = ra;

@@ -46,6 +46,7 @@ __device__ void dm_ring_head(const DmRouteArgs& a, const int32_t* res0, const in
         if (pe && rank >= a.peer_cap) r_kind[tid] = -1;
         __syncthreads();
     }
+    dm_pcie_pick(a, r_ids, r_kind, r_pf, tid);   // basalt-volta: the bus's share of the misses (kind 1)
     if (tid < n) {
         if (r_kind[tid] < 0) atomicAdd(&r_cnt[0], 1);
         else if (r_kind[tid] == 2) atomicAdd(&r_cnt[1], 1);

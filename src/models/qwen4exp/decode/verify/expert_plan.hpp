@@ -30,6 +30,18 @@ struct DecMoe {
     unsigned long long* ptab0 = nullptr;   // [n_layers * n_expert] CUDA0 blob address or 0
     unsigned int* pub = nullptr;           // [rings][4] the FFN read's counts for the ring's block (HcFusedArgs::pub_ctr)
     unsigned int* cseen = nullptr;         // the combine's last ring whose CPU word it saw (dec_moe_combine's cpu_seen)
+    // basalt-volta PCIe tier (dec_moe_pcie.cuh): BASALT_VOLTA_PCIE=1 on, =test the bitwise check, unset off
+    int pcie_mode = 0;                                   ///< 0 off, 1 the bus takes a share of the misses, 2 test
+    unsigned long long* pcie_src = nullptr;              ///< device [n_layers * n_expert] host alias or 0
+    basalt::kernels::DmPcieParams* h_ppar = nullptr;     ///< mapped: the split's parameters
+    basalt::kernels::DmPcieParams* m_ppar = nullptr;
+    basalt::kernels::DmPcie* pcie = nullptr;             ///< device: the layer's PCIe groups
+    float* pcie_rows = nullptr;                          ///< device: the test's staged rows (window entries x n_embd)
+    unsigned long long* pcie_ctr = nullptr;              ///< device: the test's counters
+    int64_t pcie_windows = 0;                            ///< windows since the test counters were last reported
+    cudaStream_t pcie_s = nullptr;                       ///< the copies' side stream (null: they run after CUDA0's groups)
+    cudaEvent_t pcie_fork = nullptr, pcie_join = nullptr;
+    int pcie_blocks = 16;                                ///< the side stream's copy blocks
     unsigned long long* route_counts = nullptr;   // [8] what the opt-in routing changes did (route_report); null: none on
     // [rings + 1]: per layer the last adaptive round whose copies into its slots are in, then the round the window's
     // gate/up launches wait for (DmGlueArgs::landed)

@@ -8,3 +8,4 @@
 #include "dec_moe_vram.hpp"
 #include "dec_moe_kernels.cuh"   // route, stage, wait and the tests
 #include "dec_moe_host.cuh"   // the launchers
+#include "dec_moe_pcie.cuh"   // basalt-volta: the PCIe tier

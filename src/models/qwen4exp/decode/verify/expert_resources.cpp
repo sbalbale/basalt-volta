@@ -22,6 +22,7 @@
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -49,6 +50,89 @@ int Verifier::tile_format(int64_t l) const {
     return 0;
 }
 using namespace verify_detail;
+
+namespace {
+double env_num(const char* name, double def) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || *v == '\0') return def;
+    char* e = nullptr;
+    const double x = std::strtod(v, &e);
+    return e != v ? x : def;
+}
+}  // namespace
+
+// basalt-volta PCIe tier (dec_moe_pcie.cuh): BASALT_VOLTA_PCIE=1 lets the route send a share of each layer's missed
+// experts over the bus into the staging slots (computed by the VRAM tier's kernels), =test stages resident experts
+// beside their VRAM rows and counts any row that differs.  Off with a peer card or a layer split (one card only), an
+// expert source without device aliases, per-expert formats or no staging.  Tunables: BASALT_VOLTA_PCIE_CAP (blobs a
+// layer, 8), _CPU_US (the pool's time per missed expert, 85), _BUS_US (a blob over the link and its compute; default
+// from the blob size at 11 GB/s), _FIX_US (the card's VRAM work before the copies, 40), _MIN_MISS (0).
+static bool dm_pcie_init(DecMoe& d, ExpertSource* src, const ModelGeometry& g, int64_t slots, bool multi, int64_t entries,
+                         std::string& err) {
+    const char* mode = std::getenv("BASALT_VOLTA_PCIE");
+    if (mode == nullptr || *mode == '\0' || std::strcmp(mode, "0") == 0 || std::strcmp(mode, "off") == 0) return true;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const char* why = nullptr;
+    if (multi) why = "a peer card or a layer split";
+    else if (src == nullptr) why = "no expert source";
+    else if (slots <= 0) why = "no staging slots";
+    for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l)
+        if (lay.has_per_expert(l) || lay.blob_bytes(l) % 16 != 0 || lay.blob_bytes(l) > lay.max_blob) why = "an expert format it does not cover";
+    if (why != nullptr) {
+        basalt::log::warn("basalt verify", "PCIe tier off: %s", why);
+        return true;
+    }
+    const int64_t LE = g.n_layers * g.n_expert;
+    std::vector<unsigned long long> tab((size_t) LE, 0ull);
+    int64_t have = 0;
+    for (int64_t l = 0; l < g.n_layers; ++l)
+        for (int64_t e = 0; e < g.n_expert; ++e) {
+            const uint8_t* p = src->pinned(l, e) ? src->device_alias(l, e) : nullptr;
+            if (p != nullptr && ((uintptr_t) p & 15u) == 0) { tab[(size_t) (l * g.n_expert + e)] = (unsigned long long) p; ++have; }
+        }
+    if (have == 0) {
+        basalt::log::warn("basalt verify", "PCIe tier off: no expert has a device alias (pinned and mapped host copy)");
+        return true;
+    }
+    d.pcie_mode = std::strcmp(mode, "test") == 0 ? 2 : 1;
+    const double blob = (double) lay.blob_bytes(0);
+    const bool ok = cudaMalloc((void**) &d.pcie_src, (size_t) LE * 8) == cudaSuccess &&
+                    basalt::core::device_copy(d.pcie_src, tab.data(), (size_t) LE * 8, cudaMemcpyHostToDevice) == cudaSuccess &&
+                    cudaHostAlloc((void**) &d.h_ppar, sizeof(basalt::kernels::DmPcieParams), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                    cudaHostGetDevicePointer((void**) &d.m_ppar, d.h_ppar, 0) == cudaSuccess &&
+                    cudaMalloc((void**) &d.pcie, sizeof(basalt::kernels::DmPcie)) == cudaSuccess &&
+                    cudaMemset(d.pcie, 0, sizeof(basalt::kernels::DmPcie)) == cudaSuccess &&
+                    cudaMalloc((void**) &d.pcie_ctr, 64) == cudaSuccess && cudaMemset(d.pcie_ctr, 0, 64) == cudaSuccess &&
+                    (d.pcie_mode != 2 ||
+                     cudaMalloc((void**) &d.pcie_rows, (size_t) entries * (size_t) g.n_embd * 4) == cudaSuccess);
+    if (!ok) { cudaGetLastError(); err = "verify: PCIe tier buffers"; return false; }
+    // the overlap (default): the plan and the copies on a side stream from the route on, beside CUDA0's VRAM groups
+    const bool overlap = env_num("BASALT_VOLTA_PCIE_OVERLAP", 1.0) != 0.0;
+    if (overlap) {
+        if (cudaStreamCreateWithFlags(&d.pcie_s, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&d.pcie_fork, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&d.pcie_join, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            err = "verify: PCIe tier stream";
+            return false;
+        }
+        d.pcie_blocks = (int) std::clamp(env_num("BASALT_VOLTA_PCIE_BLOCKS", 16.0), 1.0, 640.0);
+    }
+    basalt::kernels::DmPcieParams p;
+    p.cap = (int) std::clamp(env_num("BASALT_VOLTA_PCIE_CAP", 8.0), 0.0, (double) std::min<int64_t>(slots, 64));
+    p.cpu_us = (float) env_num("BASALT_VOLTA_PCIE_CPU_US", 85.0);
+    p.bus_us = (float) env_num("BASALT_VOLTA_PCIE_BUS_US", blob / 11.0e3 + 10.0);
+    p.fix_us = (float) env_num("BASALT_VOLTA_PCIE_FIX_US", overlap ? 20.0 : 80.0);
+    p.min_miss = (int) env_num("BASALT_VOLTA_PCIE_MIN_MISS", 0.0);
+    p.test = d.pcie_mode == 2;
+    *d.h_ppar = p;
+    basalt::log::info("basalt verify", "PCIe tier %s: %lld of %lld experts have a host alias; up to %d blobs a layer, "
+                      "cpu %.0f us / bus %.0f us / fix %.0f us an expert, min %d misses, copies %s",
+                      d.pcie_mode == 2 ? "TEST (resident experts staged and compared, no share)" : "on",
+                      (long long) have, (long long) LE, p.cap, p.cpu_us, p.bus_us, p.fix_us, p.min_miss,
+                      overlap ? "on a side stream" : "after the VRAM groups");
+    return true;
+}
 
 // The staged copies of the last batch window, in ns: [layer * 2] the copy's start and [layer * 2 + 1] its end (0: none this window)
 bool Verifier::link_stamps(std::vector<unsigned long long>& out) {
@@ -151,6 +235,7 @@ bool Verifier::dm_init(std::string& err) {
         cudaGetLastError();
         d->pin = nullptr;
     }
+    if (!dm_pcie_init(*d, warm_src_, g, staging_ != nullptr ? kStagingHost : 0, peers || split, T * K, err)) return false;
     // the warm-ups' predictors, quantized once: every layer's router in int8 for the peer's, in 4-bit for the CPU pool's
     // the CPU warm-up is for layers with q8 activation rows
     const bool float_rows = std::any_of(lay.fmt.begin(), lay.fmt.end(), [](const basalt::kernels::cpu::NativeFmt& f) {
@@ -307,10 +392,15 @@ void Verifier::dm_free() {
     for (void* p : {(void*) d->res0, (void*) d->res1, (void*) d->plan, (void*) d->ctr, (void*) d->slot_off, d->vscr,
                     (void*) d->vsync, d->xq_pub, (void*) d->wstat,
                     (void*) d->ptab0, (void*) d->pub, (void*) d->cseen, (void*) d->landed,
-                    (void*) d->route_counts})
+                    (void*) d->route_counts, (void*) d->pcie_src, (void*) d->pcie, (void*) d->pcie_rows,
+                    (void*) d->pcie_ctr})
         if (p) cudaFree(p);
     if (d->pin) cudaFreeHost(d->pin);
     if (d->landed_pin) cudaFreeHost(d->landed_pin);
+    if (d->h_ppar) cudaFreeHost(d->h_ppar);
+    if (d->pcie_s) { cudaStreamSynchronize(d->pcie_s); cudaStreamDestroy(d->pcie_s); }
+    if (d->pcie_fork) cudaEventDestroy(d->pcie_fork);
+    if (d->pcie_join) cudaEventDestroy(d->pcie_join);
     for (void* h : {(void*) d->h_ring, (void*) d->h_x, (void*) d->h_xq, (void*) d->h_xh, (void*) d->h_w, (void*) d->h_rows})
         if (h) cudaFreeHost(h);
     delete d;

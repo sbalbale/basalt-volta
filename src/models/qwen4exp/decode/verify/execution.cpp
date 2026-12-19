@@ -462,6 +462,13 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         dm_->wstat_windows = 0;
         dm_->wstat_t = 0;
     }
+    if (tail_on() && dm_->pcie_mode == 2 && ++dm_->pcie_windows == wstat_every) {
+        // basalt-volta BASALT_VOLTA_PCIE=test: the staged rows against the VRAM tier's, cumulative
+        unsigned long long c[3] = {};
+        basalt::core::device_copy(c, dm_->pcie_ctr, sizeof c, cudaMemcpyDeviceToHost);
+        basalt::log::raw("basalt verify: PCIe tier test: %llu staged rows compared, %llu differ (%llu values)\n", c[0], c[1], c[2]);
+        dm_->pcie_windows = 0;
+    }
     // the window does not retire the commit: whoever reads the session from the host or another stream calls wait_commit(),
     // and a finished event is noticed here at no cost
     if (commit_pending_ && cudaEventQuery(commit_done_) == cudaSuccess) commit_pending_ = false;

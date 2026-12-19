@@ -165,6 +165,67 @@ __device__ __forceinline__ int dm_tier_rows(const DmRouteArgs& a, const int32_t*
 }
 __device__ __forceinline__ int dm_tier(const DmRouteArgs& a, int32_t e) { return dm_tier_rows(a, a.res0, a.res1, e); }
 
+// basalt-volta PCIe tier: the bus's share of the layer's missed experts (DmPcieParams).  Called by every thread of a
+// kDmThreads block (thread tid holds entry tid) once the CPU entries are kind -1: the chosen experts' entries become
+// kind 1 (the card copies their blobs into staging and computes them with the VRAM tier's kernels; the CPU pool skips
+// them).  Candidates: a CPU entry with a valid id, not repeated in its token (dm_tier's rule) and a host alias.  The
+// experts with the most rows go first (ties: routing order).  `tmp`: kDmCap shared words.  No-op without pcie_par.
+__device__ void dm_pcie_pick(const DmRouteArgs& a, const int32_t* ids, int32_t* kind, int32_t* tmp, int tid) {
+    if (a.pcie_src == nullptr || a.pcie_par == nullptr) return;   // (uniform)
+    __shared__ int s_cap, s_minm, s_m, s_nbus;
+    __shared__ float s_c, s_b, s_f;
+    const int n = a.n_tok * a.k;
+    if (tid == 0) {   // one read of the live parameters for the whole block
+        const volatile DmPcieParams* p = a.pcie_par;
+        s_cap = p->test ? 0 : min(p->cap, 64);
+        s_minm = p->min_miss;
+        s_c = p->cpu_us; s_b = p->bus_us; s_f = p->fix_us;
+        s_m = 0;
+    }
+    __syncthreads();
+    if (s_cap <= 0) return;   // (uniform)
+    const int32_t e = tid < n ? ids[tid] : -1;
+    bool cand = tid < n && kind[tid] == -1 && e >= 0 && e < a.n_expert;
+    for (int j = tid - tid % a.k; cand && j < tid; ++j) cand = ids[j] != e;
+    if (cand) cand = a.pcie_src[e] != 0ull;
+    __syncthreads();                       // every kind read before any is marked
+    if (cand) kind[tid] = -2;              // marked: a candidate
+    __syncthreads();
+    int first = tid, rows = 0;
+    if (cand) {
+        for (int j = 0; j < n; ++j)
+            if (kind[j] == -2 && ids[j] == e) {
+                if (j < first) first = j;
+                ++rows;
+            }
+    }
+    if (tid < kDmCap) tmp[tid] = cand && first == tid ? rows : 0;   // a distinct miss's rows at its first entry
+    if (cand && first == tid) atomicAdd(&s_m, 1);
+    __syncthreads();
+    int rank = 0;
+    if (cand && first == tid)
+        for (int j = 0; j < n; ++j) {
+            const int r = tmp[j];
+            rank += r > rows || (r == rows && r > 0 && j < tid);
+        }
+    if (tid == 0) {   // the split: n experts over the bus minimising max(cpu (m - n), fix + bus n)
+        const int m = s_m;
+        int best = 0;
+        float cost = s_c * (float) m;
+        if (m >= s_minm)
+            for (int nb = 1; nb <= min(m, s_cap); ++nb) {
+                const float t = fmaxf(s_c * (float) (m - nb), s_f + s_b * (float) nb);
+                if (t < cost) { cost = t; best = nb; }
+            }
+        s_nbus = best;
+    }
+    __syncthreads();
+    if (tid < kDmCap && cand && first == tid) tmp[tid] = rank;   // (every rows read above is done)
+    __syncthreads();
+    if (cand) kind[tid] = tmp[first] < s_nbus ? 1 : -1;
+    __syncthreads();
+}
+
 // The further peers' ring headers: each holds its own entries as kind 2 and every other GPU's as 0.
 __device__ void dm_xring_headers(const DmRouteArgs& a, const int32_t* ids, const int32_t* kind, int n, int tid,
                                  const int32_t* nx, int n_vram, int n_cpu) {
