@@ -219,11 +219,21 @@ __device__ __forceinline__ void fp8_mma_tile_coordinates(std::int32_t linear, st
     }
 }
 
+}  // namespace basalt::kernels::fp8_tma
+#ifdef BASALT_VOLTA
+#include "volta/fp8_stage_volta.cuh"  // basalt-volta: SIMT form of the stage below
+#endif
+namespace basalt::kernels::fp8_tma {
+
 template <class Schedule>
 __device__ __forceinline__ void fp8_mma_compute_stage(const std::uint8_t* activation_stage,
                                                       const std::uint8_t* weight_stage,
                                                       float (&accumulators)[Schedule::kMmaTokens][Schedule::kMmaRows][4],
                                                       int warp, int lane) {
+#ifdef BASALT_VOLTA
+    // basalt-volta: exact-E4M3 SIMT fp32 (skips all-zero token rows); emulated ldmatrix + HMMA.884 was ~7x slower
+    volta_fp8::compute_stage<Schedule>(activation_stage, weight_stage, accumulators, warp, lane);
+#else
     constexpr int BK = Schedule::kBlockK;
     const int warp_token = warp / Schedule::kWarpsRows;
     const int warp_row = warp % Schedule::kWarpsRows;
@@ -290,6 +300,7 @@ __device__ __forceinline__ void fp8_mma_compute_stage(const std::uint8_t* activa
             }
         }
     }
+#endif
 }
 
 template <class Schedule, bool FullTokens, class Epilogue, class Output, class RowPolicy>
