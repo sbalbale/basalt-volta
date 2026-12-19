@@ -1,0 +1,50 @@
+== q4-2x-k8v4 kv=k8v4 model=models/Qwen4-35B-A3B-NVFP4.basalt slots=2 bin=15a1f9f705fa Sat Dec 19 17:29:24 UTC 2026
+UP
+enginelog /root/.cache/basalt/2b6e2668d86e1b56/engine.log from 36373
+OUT: 'The capital of France is Paris.'
+T: {'prompt_per_second': 270.7, 'predicted_per_second': 144.9}
+OUT: '# Fibonacci Function in Python\n\nHere are a few approaches to compute the n-th Fibonacci number:\n\n## 1. Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    """Return the n-th Fibonacci number (0-indexed)."""\n    if n < 0'
+T: {'prompt_per_second': 172.4, 'predicted_per_second': 132.5}
+[server] placed   cuda0 14.0GiB 5.7s
+[server] placed   ram 17.4GiB 11.9s
+[server] warning: --kv k8v4 with 2 slots: the slots take turns (no batch kernels for this K/V)
+[server] loaded   31.4GiB 13.1s  cuda0=14.0GiB ram=17.4GiB
+decode {"prompt_n": 48, "ttft": 0.18, "pp_tps": 267.9, "gen_n": 512, "tg_tps": 119.9, "wall": 4.4, "srv_pp": 292.9, "srv_tg": 119.8, "draft_acc": [231
+decode {"prompt_n": 48, "ttft": 0.05, "pp_tps": 1034.6, "gen_n": 512, "tg_tps": 120.3, "wall": 4.3, "srv_pp": 192.3, "srv_tg": 120.2, "draft_acc": [22
+prefill {"prompt_n": 17382, "ttft": 6.36, "pp_tps": 2731.6, "gen_n": 16, "tg_tps": 104.7, "wall": 6.5, "srv_pp": 2749.2, "srv_tg": 114.4, "draft_acc":
+multi 2 {"per_stream_tg": [59.2, 62.2], "agg_tps": 113.1, "wall": 9.1}
+## q1_extract
+tg 194.6 wall 2.5 | {"facts": [{"subject": "User", "predicate": "moved from", "object": "Denver", "type": "biographical", "confidence": 0.95}, {"subject": "User", "predicate": "now lives in", "object": "Boise (moved last month)", "type": "b
+## q2_code
+tg 193.3 wall 2.1 | ```python def merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:     if not intervals:         return []     result = [list(sorted(intervals)[0])]     for start, end in sorted(intervals)[1:]:    
+## q4_reason
+tg 176.0 wall 2.3 | **Ball's price:** $0.05 (bat is $1.05)  **Second-youngest:** Dave (order oldest→youngest: Alice, Bob, Carol, Dave, Eve)  **Letter 'r' count:** 6 (3 in "strawberry" + 3 in "raspberry")
+## q5_tool
+tg 190.0 wall 0.6 | [[{"index": 0, "id": "call_45ffa8ea769d4bd88daf0dc6", "type": "function", "function": {"name": "get_weather", "arguments": ""}}], [{"index": 0, "function": {"arguments": "{"}}], [{"index": 0, "function": {"arguments": "\
+## q9_invoice
+tg 234.2 wall 7.0 | {   "invoice_number": "A-77312",   "line_items": [     { "name": "Copper fittings 3/4in", "qty": 12, "unit": 4.85, "total": 58.20 },     { "name": "PEX tubing 100ft", "qty": 2, "unit": 39.99, "total": 79.98 },     { "nam
+## q6_needle230k
+222206 pp 2985.1 tg 116.2 amber-falcon-4402
+Mem:              54          23          23           2          10          30
+DONE
+== streams
+1 400 120.2
+aggregate 111.5 tok/s wall 3.6
+1 400 65.2
+2 400 62.8
+aggregate 117.4 tok/s wall 6.8
+== gsm8k
+q4-2x-k8v4 gsm8k 100/100 secs 100
+== hit/pcie
+[server] s1 done  pp=95/0c 0.2s  tg=156 222.8t/s acc=78% dl=5.0  ttft=0.2s  end=stop  hit=97.7%  pcie=0.0%
+[server] s2 done  pp=86/0c 0.2s  tg=121 238.6t/s acc=86% dl=5.3  ttft=0.2s  end=stop  hit=98.9%  pcie=0.0%
+[server] s1 done  pp=76/0c 0.2s  tg=46 212.2t/s acc=76% dl=4.6  ttft=0.2s  end=stop  hit=99.3%  pcie=0.0%
+[server] s2 done  pp=98/0c 0.2s  tg=105 201.1t/s acc=79% dl=4.0  ttft=0.2s  end=stop  hit=98.3%  pcie=0.0%
+[server] s1 done  pp=140/0c 0.2s  tg=198 188.8t/s acc=71% dl=3.9  ttft=0.3s  end=stop  hit=97.7%  pcie=0.0%
+[server] s2 done  pp=126/0c 0.2s  tg=123 216.7t/s acc=73% dl=4.9  ttft=0.2s  end=stop  hit=98.9%  pcie=0.0%
+== engine slots
+12-19 17:29:31 basalt generate: expert cache auto: 12.58 GiB free, 544 MiB reserved (+7 MiB for the draft head, +439 MiB for what the start loads after, +61 MiB for the first requests) -> 7008 slots
+12-19 17:29:31 basalt generate: elastic KV: 4096 cells backed per session, the other 4.72 GiB of KV are the expert cache's last 2866 slots until a request needs them
+12-19 17:29:31 basalt generate: expert cache 7008 slots, 11.55 GiB of VRAM; policy is
+12-19 17:29:45 basalt serve: elastic KV: about 524288 cells fit in the 2 sessions (524288 at full context) before the expert cache reaches its 325-slot floor
+slots min 5544 max 6913 last 5568 | hit-rate lines 138 mean 97.6

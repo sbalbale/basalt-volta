@@ -1,0 +1,18 @@
+decode {"prompt_n": 48, "ttft": 0.32, "pp_tps": 152.0, "gen_n": 512, "tg_tps": 93.6, "wall": 5.8, "srv_pp": 160.4, "srv_tg": 93.6, "draft_acc": [237, 
+decode {"prompt_n": 48, "ttft": 0.09, "pp_tps": 556.5, "gen_n": 512, "tg_tps": 93.2, "wall": 5.6, "srv_pp": 83.9, "srv_tg": 93.1, "draft_acc": [222, 4
+prefill {"prompt_n": 17382, "ttft": 7.58, "pp_tps": 2293.0, "gen_n": 16, "tg_tps": 52.5, "wall": 7.9, "srv_pp": 2309.3, "srv_tg": 56.8, "draft_acc": [
+multi 2 {"per_stream_tg": [60.0, 60.7], "agg_tps": 109.9, "wall": 9.3}
+## q1_extract
+tg 120.8 wall 4.8 | {"facts": [{"subject": "user", "predicate": "previously_resided_in", "object": "Denver", "type": "biographical", "confidence": 0.95}, {"subject": "user", "predicate": "resides_in", "object": "Boise", "type": "biographica
+## q2_code
+tg 96.9 wall 4.5 | ```python def merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:     if not intervals:         return []     intervals = sorted(intervals)     merged = [list(intervals[0])]     for start, end in 
+## q4_reason
+tg 107.9 wall 3.4 | **Ball's price:** $0.05 (bat = $1.05)  **Second youngest:** Dave (order oldest→youngest: Alice, Bob, Carol, Dave, Eve)  **Count of 'r':** 6 (3 in "strawberry" + 3 in "raspberry")
+## q5_tool
+tg 81.3 wall 1.3 | [[{"index": 0, "id": "call_7b031acb4c7d4ed4ad949271", "type": "function", "function": {"name": "get_weather", "arguments": ""}}], [{"index": 0, "function": {"arguments": "{"}}], [{"index": 0, "function": {"arguments": "\
+## q9_invoice
+tg 122.6 wall 8.8 | ```json {   "invoice_number": "A-77312",   "line_items": [     { "name": "Copper fittings 3/4in", "qty": 12, "unit": 4.85, "total": 58.20 },     { "name": "PEX tubing 100ft", "qty": 2, "unit": 39.99, "total": 79.98 },   
+## q6_needle230k
+222206 pp 2437.8 tg 63.8 amber-falcon-4402
+Mem:              54          30           9           2          16          23
+DONE

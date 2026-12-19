@@ -1,0 +1,74 @@
+== q6-2x-k8v4 kv=k8v4 model=models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt slots=2 bin=15a1f9f705fa Sat Dec 19 17:51:27 UTC 2026
+UP
+/opt/basalt-volta-lab/kvfp4/cmp.sh: line 7: $EL: ambiguous redirect
+enginelog /root/.cache/basalt/0dd834c36192567d/engine.log
+/root/.cache/basalt/0dd834c36192567d/engine.log from 
+RAW: {"error": {"type": "server_error", "message": "cudaMalloc(130175488) for the weight arena failed (out of memory): 113 MiB of 16144 MiB VRAM free on this GPU. The arena is allocated first, before the KV and expert caches: another program (or an engine that is still exiting) holds the rest - nvidia-smi / rocm-smi lists them; the next request restarts it"}}
+RAW: {"error": {"type": "server_error", "message": "cudaMalloc(130175488) for the weight arena failed (out of memory): 113 MiB of 16144 MiB VRAM free on this GPU. The arena is allocated first, before the KV and expert caches: another program (or an engine that is still exiting) holds the rest - nvidia-smi / rocm-smi lists them; the next request restarts it"}}
+urllib.error.HTTPError: HTTP Error 503: Service Unavailable
+urllib.error.HTTPError: HTTP Error 503: Service Unavailable
+urllib.error.HTTPError: HTTP Error 503: Service Unavailable
+TypeError: 'NoneType' object is not subscriptable
+## q1_extract
+FAIL ^^^^^^
+  File "/usr/lib/python3.13/urllib/request.py", line 466, in _call_chain
+    result = func(*args)
+  File "/usr/lib/python3.13/urllib/request.py", line 613, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 503: Service Unavailable
+
+## q2_code
+FAIL ^^^^^^
+  File "/usr/lib/python3.13/urllib/request.py", line 466, in _call_chain
+    result = func(*args)
+  File "/usr/lib/python3.13/urllib/request.py", line 613, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 503: Service Unavailable
+
+## q4_reason
+FAIL ^^^^^^
+  File "/usr/lib/python3.13/urllib/request.py", line 466, in _call_chain
+    result = func(*args)
+  File "/usr/lib/python3.13/urllib/request.py", line 613, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 503: Service Unavailable
+
+## q5_tool
+FAIL ^^^^^^
+  File "/usr/lib/python3.13/urllib/request.py", line 466, in _call_chain
+    result = func(*args)
+  File "/usr/lib/python3.13/urllib/request.py", line 613, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 503: Service Unavailable
+
+## q9_invoice
+FAIL ^^^^^^
+  File "/usr/lib/python3.13/urllib/request.py", line 466, in _call_chain
+    result = func(*args)
+  File "/usr/lib/python3.13/urllib/request.py", line 613, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 503: Service Unavailable
+
+## q6_needle230k
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import json,sys;t=sys.stdin.read();d=json.loads(t[t.index("{"):]);s=d["summary"];print(s["prompt_n"],"pp",s["pp_tps"],"tg",s["tg_tps"],d["content"][:40])
+                                                      ~~~~~~~^^^^^
+ValueError: substring not found
+Mem:              54          29          16           1           9          24
+DONE
+== streams
+Traceback (most recent call last):
+  File "<stdin>", line 4, in <module>
+KeyError: 'usage'
+Traceback (most recent call last):
+  File "<stdin>", line 4, in <module>
+KeyError: 'usage'
+== gsm8k
+  File "/usr/lib/python3.13/urllib/request.py", line 613, in http_error_default
+    raise HTTPError(req.full_url, code, msg, hdrs, fp)
+urllib.error.HTTPError: HTTP Error 503: Service Unavailable
+== hit/pcie
+== engine slots
+tail: invalid number of lines: '+'
+slots min None max None last None | hit-rate lines 0 mean None

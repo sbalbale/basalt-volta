@@ -1,0 +1,18 @@
+decode {"prompt_n": 48, "ttft": 0.32, "pp_tps": 149.1, "gen_n": 512, "tg_tps": 92.9, "wall": 5.8, "srv_pp": 157.5, "srv_tg": 92.9, "draft_acc": [227, 
+decode {"prompt_n": 48, "ttft": 0.09, "pp_tps": 551.1, "gen_n": 512, "tg_tps": 98.0, "wall": 5.3, "srv_pp": 75.3, "srv_tg": 97.9, "draft_acc": [230, 4
+prefill {"prompt_n": 17382, "ttft": 6.98, "pp_tps": 2490.9, "gen_n": 16, "tg_tps": 51.1, "wall": 7.3, "srv_pp": 2511.1, "srv_tg": 55.1, "draft_acc": [
+multi 2 {"per_stream_tg": [60.2, 60.6], "agg_tps": 109.1, "wall": 9.4}
+## q1_extract
+tg 116.0 wall 4.8 | {"facts": [{"subject": "User", "predicate": "lives in", "object": "Boise, Idaho", "type": "biographical", "confidence": 0.95}, {"subject": "User", "predicate": "previously lived in", "object": "Denver, Colorado", "type":
+## q2_code
+tg 96.9 wall 3.5 | ```python def merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:     """Merge overlapping or touching closed intervals; return sorted result."""     if not intervals:         return []     interv
+## q4_reason
+tg 110.4 wall 2.3 | **Ball:** $0.05 (bat $1.05)  **Second youngest:** Dave (order: Alice > Bob > Carol > Dave > Eve)  **'r' count:** 6 (3 in "strawberry" + 3 in "raspberry")
+## q5_tool
+tg 85.8 wall 1.2 | [[{"index": 0, "id": "call_85c5ab6a9864414a92e05791", "type": "function", "function": {"name": "get_weather", "arguments": ""}}], [{"index": 0, "function": {"arguments": "{"}}], [{"index": 0, "function": {"arguments": "\
+## q9_invoice
+tg 126.1 wall 8.9 | {   "invoice_number": "A-77312",   "line_items": [     {"name": "Copper fittings 3/4in", "qty": 12, "unit": 4.85, "total": 58.20},     {"name": "PEX tubing 100ft", "qty": 2, "unit": 39.99, "total": 79.98},     {"name": "
+## q6_needle230k
+222206 pp 2555.8 tg 66.6 amber-falcon-4402
+Mem:              54          31          15           2          10          22
+DONE

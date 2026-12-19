@@ -1,0 +1,8 @@
+f32 attn nq=64 nkv=2 cells=3000 page=64 sel<=2052 random | max|ref|=49.7  max err emu=0.00304 hmma=0.00304 |emu-hmma|max=0.000594  mean err emu=2.91e-05 hmma=2.88e-05  nonfinite=0
+f32 attn nq=64 nkv=2 cells=2052 page=1 sel<=2052 prefix | max|ref|=50.2  max err emu=0.0034 hmma=0.00336 |emu-hmma|max=0.00148  mean err emu=2.78e-05 hmma=2.84e-05  nonfinite=0
+f32 attn nq=40 nkv=2 cells=700 page=512 sel<=700 random | max|ref|=45.6  max err emu=0.00392 hmma=0.00388 |emu-hmma|max=0.000701  mean err emu=2.34e-05 hmma=2.29e-05  nonfinite=0
+GATE/f16 nq=64 nkv=2 cells=3000 page=64 sel<=2052 random | max|ref|=28.1  max err emu=0.00781 hmma=0.00782 |emu-hmma|max=0.0156  mean err emu=0.000508 hmma=0.000508 f16 differing 1617/192512  nonfinite=0
+GATE/f16 nq=48 nkv=2 cells=5000 page=4 sel<=2052 prefix | max|ref|=34.1  max err emu=0.0078 hmma=0.00799 |emu-hmma|max=0.0156  mean err emu=0.000507 hmma=0.000506 f16 differing 1485/192512  nonfinite=0
+GATE/f16 nq=1024 nkv=2 cells=8192 page=64 sel<=2052 random | max|ref|=40.3  max err emu=0.0125 hmma=0.0125 |emu-hmma|max=0.00781  mean err emu=0.000509 hmma=0.000509 f16 differing 1407/192512  nonfinite=0
+   time per launch: emulated 3.101 ms, hmma 1.554 ms (2.00x)
+PASS

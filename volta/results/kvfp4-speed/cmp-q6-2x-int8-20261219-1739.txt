@@ -1,0 +1,50 @@
+== q6-2x-int8 kv=int8 model=models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt slots=2 bin=15a1f9f705fa Sat Dec 19 17:39:28 UTC 2026
+UP
+enginelog /root/.cache/basalt/0dd834c36192567d/engine.log from 24577
+OUT: 'The capital of France is Paris.'
+T: {'prompt_per_second': 133.2, 'predicted_per_second': 95.4}
+OUT: '# Fibonacci Number Function\n\nHere are a few approaches to compute the n-th Fibonacci number:\n\n## 1. Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    """Return the n-th Fibonacci number (0-indexed)."""\n    if n < 0:'
+T: {'prompt_per_second': 97.9, 'predicted_per_second': 69.9}
+[server] placed   ram 25.1GiB 14.7s
+[server] placed   cuda0 13.8GiB 15.3s
+[server] warning: fallback: GDN qkv + z without dense_tc_pair (types 8 / 8)
+[server] loaded   38.9GiB 16.2s  cuda0=13.8GiB ram=25.1GiB
+decode {"prompt_n": 48, "ttft": 0.32, "pp_tps": 149.1, "gen_n": 512, "tg_tps": 92.9, "wall": 5.8, "srv_pp": 157.5, "srv_tg": 92.9, "draft_acc": [227, 
+decode {"prompt_n": 48, "ttft": 0.09, "pp_tps": 551.1, "gen_n": 512, "tg_tps": 98.0, "wall": 5.3, "srv_pp": 75.3, "srv_tg": 97.9, "draft_acc": [230, 4
+prefill {"prompt_n": 17382, "ttft": 6.98, "pp_tps": 2490.9, "gen_n": 16, "tg_tps": 51.1, "wall": 7.3, "srv_pp": 2511.1, "srv_tg": 55.1, "draft_acc": [
+multi 2 {"per_stream_tg": [60.2, 60.6], "agg_tps": 109.1, "wall": 9.4}
+## q1_extract
+tg 116.0 wall 4.8 | {"facts": [{"subject": "User", "predicate": "lives in", "object": "Boise, Idaho", "type": "biographical", "confidence": 0.95}, {"subject": "User", "predicate": "previously lived in", "object": "Denver, Colorado", "type":
+## q2_code
+tg 96.9 wall 3.5 | ```python def merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:     """Merge overlapping or touching closed intervals; return sorted result."""     if not intervals:         return []     interv
+## q4_reason
+tg 110.4 wall 2.3 | **Ball:** $0.05 (bat $1.05)  **Second youngest:** Dave (order: Alice > Bob > Carol > Dave > Eve)  **'r' count:** 6 (3 in "strawberry" + 3 in "raspberry")
+## q5_tool
+tg 85.8 wall 1.2 | [[{"index": 0, "id": "call_85c5ab6a9864414a92e05791", "type": "function", "function": {"name": "get_weather", "arguments": ""}}], [{"index": 0, "function": {"arguments": "{"}}], [{"index": 0, "function": {"arguments": "\
+## q9_invoice
+tg 126.1 wall 8.9 | {   "invoice_number": "A-77312",   "line_items": [     {"name": "Copper fittings 3/4in", "qty": 12, "unit": 4.85, "total": 58.20},     {"name": "PEX tubing 100ft", "qty": 2, "unit": 39.99, "total": 79.98},     {"name": "
+## q6_needle230k
+222206 pp 2555.8 tg 66.6 amber-falcon-4402
+Mem:              54          31          15           2          10          22
+DONE
+== streams
+1 400 88.9
+aggregate 80.3 tok/s wall 5.0
+1 400 61.0
+2 400 64.9
+aggregate 112.6 tok/s wall 7.1
+== gsm8k
+q6-2x-int8 gsm8k 99/100 secs 168
+== hit/pcie
+[server] s1 done  pp=95/0c 0.5s  tg=124 126.0t/s acc=81% dl=5.0  ttft=0.5s  end=stop  hit=87.8%  pcie=0.0%
+[server] s2 done  pp=86/0c 0.4s  tg=121 173.1t/s acc=89% dl=5.8  ttft=0.4s  end=stop  hit=93.8%  pcie=0.0%
+[server] s1 done  pp=76/0c 0.4s  tg=46 155.4t/s acc=80% dl=4.6  ttft=0.4s  end=stop  hit=94.5%  pcie=0.0%
+[server] s2 done  pp=98/0c 0.4s  tg=118 138.1t/s acc=80% dl=4.1  ttft=0.4s  end=stop  hit=92.9%  pcie=0.0%
+[server] s1 done  pp=140/0c 0.5s  tg=174 125.1t/s acc=73% dl=4.0  ttft=0.5s  end=stop  hit=91.4%  pcie=0.0%
+[server] s2 done  pp=126/0c 0.5s  tg=131 133.6t/s acc=72% dl=4.2  ttft=0.5s  end=stop  hit=92.8%  pcie=0.0%
+== engine slots
+12-19 17:39:35 basalt generate: expert cache auto: 12.48 GiB free, 544 MiB reserved (+229 MiB for the draft head, +496 MiB for what the start loads after, +61 MiB for the first requests) -> 4653 slots
+12-19 17:39:35 basalt generate: elastic KV: 4096 cells backed per session, the other 5.88 GiB of KV are the expert cache's last 2447 slots until a request needs them
+12-19 17:39:35 basalt generate: expert cache 4653 slots, 11.18 GiB of VRAM; policy is
+12-19 17:39:52 basalt serve: elastic KV: about 524288 cells fit in the 2 sessions (524288 at full context) before the expert cache reaches its 287-slot floor
+slots min 3286 max 4549 last 3302 | hit-rate lines 138 mean 90.0
