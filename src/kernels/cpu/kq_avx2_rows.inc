@@ -154,6 +154,13 @@ struct Acc128Store<NT, true> {
 #include "kq_avx2_kquants.inc"
 
 // ---- Q6_K x Q8_K (ggml_vec_dot_q6_K_q8_K)
+#if defined(BASALT_VOLTA)
+// Volta host (AVX2, no VNNI): the m32s correction maddubs(32, q8) of a token's sub-block is the same for every row, so
+// rows_nt computes it once per call (kQ6CorrMaxT tokens or fewer) and q6k_dot loads it: the same int16 lanes, the same bits.
+constexpr int kQ6CorrMaxT = 6;   // 7-8 tokens: the extra loads cost more than the maddubs they save
+thread_local const __m256i* g_q6corr = nullptr;
+#endif
+
 template<int NT>
 void q6k_dot(const block_q6_K* x, int nb, const void* const* act, float* res) {
     const __m256i m4 = _mm256_set1_epi8(0xF);
@@ -241,6 +248,12 @@ void q6k_dot(const block_q6_K* x, int nb, const void* const* act, float* res) {
         }
         res[0] = hsum_float_8(acc);
     } else {
+#if defined(BASALT_VOLTA)
+#define Q6C(h,k) (corr ? _mm256_load_si256(corr + ((size_t) i * NT + t) * 8 + 4 * (h) + (k)) : _mm256_maddubs_epi16(m32s, q8_##k))
+    const __m256i* corr = g_q6corr;
+#else
+#define Q6C(h,k) _mm256_maddubs_epi16(m32s, q8_##k)
+#endif
     AccStore<NT, (NT > 2)> acc;
     acc.zero();
     for (int i = 0; i < nb; ++i) {
@@ -267,14 +280,14 @@ void q6k_dot(const block_q6_K* x, int nb, const void* const* act, float* res) {
                 const uint8_t* yq = (const uint8_t*) ((const block_q8_K*) ((const uint8_t*) act[t] + y_off))->qs;
                 const __m256i q8_0 = _mm256_loadu_si256((const __m256i*) (yq + 0));
                 __m256i a0 = _mm256_madd_epi16(
-                    _mm256_sub_epi16(_mm256_maddubs_epi16(q0, q8_0), _mm256_maddubs_epi16(m32s, q8_0)), s0);
+                    _mm256_sub_epi16(_mm256_maddubs_epi16(q0, q8_0), Q6C(0,0)), s0);
                 const __m256i q8_1 = _mm256_loadu_si256((const __m256i*) (yq + 32));
                 __m256i a1 = _mm256_madd_epi16(
-                    _mm256_sub_epi16(_mm256_maddubs_epi16(q1, q8_1), _mm256_maddubs_epi16(m32s, q8_1)), s1);
+                    _mm256_sub_epi16(_mm256_maddubs_epi16(q1, q8_1), Q6C(0,1)), s1);
                 const __m256i q8_2 = _mm256_loadu_si256((const __m256i*) (yq + 64));
-                a0 = kq_acc_i16(a0, _mm256_sub_epi16(_mm256_maddubs_epi16(q2, q8_2), _mm256_maddubs_epi16(m32s, q8_2)), s2);
+                a0 = kq_acc_i16(a0, _mm256_sub_epi16(_mm256_maddubs_epi16(q2, q8_2), Q6C(0,2)), s2);
                 const __m256i q8_3 = _mm256_loadu_si256((const __m256i*) (yq + 96));
-                a1 = kq_acc_i16(a1, _mm256_sub_epi16(_mm256_maddubs_epi16(q3, q8_3), _mm256_maddubs_epi16(m32s, q8_3)), s3);
+                a1 = kq_acc_i16(a1, _mm256_sub_epi16(_mm256_maddubs_epi16(q3, q8_3), Q6C(0,3)), s3);
                 _mm256_store_si256((__m256i*) sumi_buf[t], _mm256_add_epi32(a0, a1));
             }
         }
@@ -297,14 +310,14 @@ void q6k_dot(const block_q6_K* x, int nb, const void* const* act, float* res) {
                 const uint8_t* yq = (const uint8_t*) y->qs;
                 const __m256i q8_0 = _mm256_loadu_si256((const __m256i*) (yq + 128));
                 __m256i a0 = _mm256_madd_epi16(
-                    _mm256_sub_epi16(_mm256_maddubs_epi16(q0, q8_0), _mm256_maddubs_epi16(m32s, q8_0)), s0);
+                    _mm256_sub_epi16(_mm256_maddubs_epi16(q0, q8_0), Q6C(1,0)), s0);
                 const __m256i q8_1 = _mm256_loadu_si256((const __m256i*) (yq + 160));
                 __m256i a1 = _mm256_madd_epi16(
-                    _mm256_sub_epi16(_mm256_maddubs_epi16(q1, q8_1), _mm256_maddubs_epi16(m32s, q8_1)), s1);
+                    _mm256_sub_epi16(_mm256_maddubs_epi16(q1, q8_1), Q6C(1,1)), s1);
                 const __m256i q8_2 = _mm256_loadu_si256((const __m256i*) (yq + 192));
-                a0 = kq_acc_i16(a0, _mm256_sub_epi16(_mm256_maddubs_epi16(q2, q8_2), _mm256_maddubs_epi16(m32s, q8_2)), s2);
+                a0 = kq_acc_i16(a0, _mm256_sub_epi16(_mm256_maddubs_epi16(q2, q8_2), Q6C(1,2)), s2);
                 const __m256i q8_3 = _mm256_loadu_si256((const __m256i*) (yq + 224));
-                a1 = kq_acc_i16(a1, _mm256_sub_epi16(_mm256_maddubs_epi16(q3, q8_3), _mm256_maddubs_epi16(m32s, q8_3)), s3);
+                a1 = kq_acc_i16(a1, _mm256_sub_epi16(_mm256_maddubs_epi16(q3, q8_3), Q6C(1,3)), s3);
                 const __m256i sumi = _mm256_add_epi32(_mm256_load_si256((const __m256i*) sumi_buf[t]),
                                                       _mm256_add_epi32(a0, a1));
                 acc.fmadd(t, _mm256_set1_ps(y->d * xd), _mm256_cvtepi32_ps(sumi));
@@ -314,6 +327,8 @@ void q6k_dot(const block_q6_K* x, int nb, const void* const* act, float* res) {
     for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc.load(t));
     }
 }
+
+#undef Q6C
 
 // ---- Q5_0 x Q8_0 (ggml_vec_dot_q5_0_q8_0, __AVX2__)
 // Pre-packed 32-byte-aligned Q8_0/Q8_1 activation payloads eliminate 34/36-byte cache-line splits and free token GPRs.
@@ -606,7 +621,28 @@ void rows_nt(int type, const uint8_t* w, size_t row_bytes, int n, const void* co
         case GGML_TYPE_Q3_K: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q3k_dot<NT>((const block_q3_K*) p, nb, a, s); }, w, row_bytes, n / QK_K, act, out, r0, r1); break;
         case GGML_TYPE_Q4_K: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q4k_dot<NT>((const block_q4_K*) p, nb, a, s); }, w, row_bytes, n / QK_K, act, out, r0, r1); break;
         case GGML_TYPE_Q5_K: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q5k_dot<NT>((const block_q5_K*) p, nb, a, s); }, w, row_bytes, n / QK_K, act, out, r0, r1); break;
-        case GGML_TYPE_Q6_K: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q6k_dot<NT>((const block_q6_K*) p, nb, a, s); }, w, row_bytes, n / QK_K, act, out, r0, r1); break;
+        case GGML_TYPE_Q6_K:
+#if defined(BASALT_VOLTA)
+            if constexpr (NT > 1 && NT <= kQ6CorrMaxT) {
+                const int nbk = n / QK_K;
+                thread_local std::vector<__m256i> cbuf;
+                if (cbuf.size() < (size_t) nbk * NT * 8) cbuf.resize((size_t) nbk * NT * 8);
+                const __m256i m32s = _mm256_set1_epi8(32);
+                for (int i = 0; i < nbk; ++i)
+                    for (int t = 0; t < NT; ++t) {
+                        const uint8_t* yq = (const uint8_t*) ((const block_q8_K*) act[t] + i)->qs;
+                        for (int k = 0; k < 8; ++k)
+                            _mm256_store_si256(&cbuf[((size_t) i * NT + t) * 8 + k],
+                                               _mm256_maddubs_epi16(m32s, _mm256_loadu_si256((const __m256i*) (yq + 32 * k))));
+                    }
+                g_q6corr = cbuf.data();
+            }
+#endif
+            rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q6k_dot<NT>((const block_q6_K*) p, nb, a, s); }, w, row_bytes, n / QK_K, act, out, r0, r1);
+#if defined(BASALT_VOLTA)
+            g_q6corr = nullptr;
+#endif
+            break;
         case GGML_TYPE_Q5_0: rows_q5_0<NT>(w, row_bytes, n / QK5_0, act, out, r0, r1); break;
         case GGML_TYPE_Q5_1: rows_q5_1<NT>(w, row_bytes, n / QK5_1, act, out, r0, r1); break;
         case GGML_TYPE_Q8_0: rows_q8_0<NT>(w, row_bytes, n / QK8_0, act, out, r0, r1); break;
