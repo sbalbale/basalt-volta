@@ -359,11 +359,7 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     Mode mode{};
     if (!prepare_read(a, r, mode)) return false;
     const Scratch s = scratch();
-#ifdef BASALT_VOLTA
-    if (false)   // basalt-volta: every width on the encoded route (CUDA-core down partials): one arithmetic for every window
-#else
     if (a.T <= kStreamColumns)
-#endif
         launch_stream(r, mode, s, stream);
     else
         launch_encoded(r, mode, s, stream, true);
