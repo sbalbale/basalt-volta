@@ -467,108 +467,216 @@ void launch_skv(const void* w0, float* y0, int n0, const void* w1, float* y1, in
 #endif  // BASALT_VOLTA
 
 #ifdef BASALT_VOLTA
-// basalt-volta: dense_sk_kernel at K = 4096 (CH = 8) for windows of six to eight tokens.  The tile kernel's
-// T * 4 block dots held across the chains (112 registers at T = 8) and its window staged whole (T * 4 KB of codes) let
-// two CTAs an SM run: 160 of the 256 CTAs, the rest a second wave behind them.  Here a lane takes the window token after
-// token: the token's four block dots, then its chain step at once (lanes of chunks 0..5 from 0, lanes of chunks 6, 7
-// from lane L - 24's value, dense_sk_kernel's pred), the codes staged four tokens a pass, three CTAs an SM.  The dots, the chains, the
-// logical warps' sums and the row scale are dense_sk_kernel's, in its order: the same bits.
-template <int T>
-__global__ void __launch_bounds__(kRowsPerCta * 32, 3) dense_sk8_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0,
-                                                                       int n0, const uint8_t* __restrict__ w1,
-                                                                       float* __restrict__ y1, int n1,
-                                                                       const uint8_t* __restrict__ x) {
-    static_assert(T >= 1 && T <= 8, "a tile of one to eight columns");
-    using C = Chain<8>;
-    constexpr int K = C::K, NB = C::NB, NBL = C::NBL;
-    constexpr int TP = T < 4 ? T : 4;   // tokens a pass
-    __shared__ __align__(16) int8_t codes[TP][K];
-    __shared__ float dsc[TP][NB];
-    __shared__ float part[kRowsPerCta][TP][32];
+// basalt-volta: dense_sk_kernel at K = 4096 (CH = 8) for windows of one to eight tokens, rows in groups of four over
+// four warps.  Warp role p of a group holds two of a row's eight 512-value chunks (p = 0: chunks 0, 6; 1: 1, 7; 2: 2, 3;
+// 3: 4, 5) for the group's four rows: lane 4 (4 s + h) + r the 128 bytes of chunk slot s, quarter h of row r (a lane of
+// dense_sk_kernel's tile).  A quarter warp's lanes read two pieces of the staged activations (the four rows' lanes of a
+// piece adjacent: half the shared-memory cycles of a 16-byte read).  The window is staged with coalesced 16-byte copies
+// of the q8_1 rows, rearranged in place; the weight rows come in whole 32-byte sectors (lanes h, h ^ 1 swap halves).
+// The arithmetic is dense_sk_kernel's, in its order: each block's exact int32 dot, logical warp (q, h)'s chain
+// fmaf(d_x, dot, a) from 0 over blocks 4 h .. + 3 of chunks q, q + 6 (chunk 6 / 7's lanes go on from chunk 0 / 1's
+// lane), h = chain(0, h) + chain(1, h) + .. + chain(5, h), then (h0 + h1) + (h2 + h3) and the row scale: the same bits.
+namespace skg {
+constexpr int kTS = 4608;   // a token's staged bytes: its q8_1 row, then in place its codes (4096) and block scales (512)
+// piece (chunk c, quarter h) -> warp role, slot
+__host__ __device__ constexpr int role_of(int c) { return c == 6 ? 0 : c == 7 ? 1 : c < 2 ? c : c < 4 ? 2 : 3; }
+__host__ __device__ constexpr int slot_of(int c) { return (c >= 6 || c == 3 || c == 5) ? 1 : 0; }
+__host__ __device__ constexpr int chunk_of(int p, int s) { return p < 2 ? p + 6 * s : 2 * p - 2 + s; }
+// piece P = 8 role + 4 slot + h holds its 128 codes at P * 128, 16-byte unit i at (i ^ (P & 7)): a warp's eight pieces
+// (P & 7 = 4 s + h) in distinct banks
+__device__ __forceinline__ int unit_off(int P, int i) { return P * 128 + ((i ^ (P & 7)) << 4); }
+}  // namespace skg
+
+#ifndef SKG_MINB
+#define SKG_MINB(G) ((G) > 4 ? 1 : (G) == 4 ? 2 : 4)
+#endif
+template <int T, int G>
+__global__ void __launch_bounds__(128 * G, SKG_MINB(G)) dense_skg_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
+                                                                     const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
+                                                                     const uint8_t* __restrict__ x) {
+    static_assert(T >= 1 && T <= 8 && G >= 1 && G <= 8, "a tile of one to eight columns");
+    constexpr int K = 4096, NT = 128 * G, TS = skg::kTS;
+    extern __shared__ __align__(16) uint8_t skg_smem[];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int g = blockIdx.x * kRowsPerCta + warp;
-    const bool second = g >= n0;
-    const int row = second ? g - n0 : g, n_out = second ? n1 : n0;
+    const int grp = warp >> 2, role = warp & 3;
+    const int pp = lane >> 2, r = lane & 3, s = pp >> 2, h = pp & 3;
+    const int P = role * 8 + pp;
+    const int c = skg::chunk_of(role, s);
+    const int nrows = n0 + n1;
+    const int g = (blockIdx.x * G + grp) * 4 + r;   // the lane's row over both matrices
+    const bool live = g < nrows;
+    const int gl = live ? g : nrows - 1;
+    const bool second = gl >= n0;
+    const int row = second ? gl - n0 : gl, n_out = second ? n1 : n0;
     const uint8_t* wm = second ? w1 : w0;
-    uint4 wv[8];
-    if (g < n0 + n1) {
-        const uint8_t* wr = wm + (size_t) row * K + (size_t) lane * 8 * 16;
+    // The weights come in waves of warps, at most SKG_INF of the SKG_W waves in flight: wave k + SKG_INF issues once wave
+    // k's rows are in.  A request waits behind every request queued before it, so with the whole matrix requested at
+    // once every warp's rows (and the window's L2 hits) come at the end of the stream, all the dots after it; in waves
+    // the early waves' dots run while the later waves stream, and the window comes early.  Waves 0 .. SKG_INF - 1 issue
+    // at once; the other warps stage the window meanwhile.
+#ifndef SKG_W
+#define SKG_W 14
+#endif
+#ifndef SKG_INF
+#define SKG_INF 3
+#endif
+    constexpr int W = SKG_W, INF = SKG_INF, NW = 4 * G;
+    static_assert(W >= 2 && INF >= 1 && INF < W && W <= NW && W - INF <= 14, "waves of warps; a named barrier each (1: the stagers)");
+    constexpr int S0 = 32 * ((INF * NW + W - 1) / W), NS = NT - S0;   // the first waves' threads; the stagers
+    static_assert(NS >= 128, "a token a pass at least");
+    const int wave = warp * W / NW;
+    // warps in wave k: ceil((k + 1) NW / W) - ceil(k NW / W)
+    auto wave_n = [](int k) { return ((k + 1) * NW + W - 1) / W - (k * NW + W - 1) / W; };
+    // the weights: lanes h, h ^ 1 (lanes l, l ^ 4) load the sectors of their two pieces whole, then swap halves
+    const int odd = h & 1;
+    const uint4* pe = reinterpret_cast<const uint4*>(wm + (size_t) row * K + c * 512 + (h & 2) * 128);
+    uint4 la[4], lb[4];
+    if (wave < INF) {
 #pragma unroll
-        for (int i = 0; i < 8; ++i) wv[i] = __ldg(reinterpret_cast<const uint4*>(wr) + i);
+        for (int j = 0; j < 4; ++j) {
+            la[j] = __ldg(pe + 2 * j + odd);       // sector j of the even lane's piece
+            lb[j] = __ldg(pe + 8 + 2 * j + odd);   // sector j of the odd lane's piece
+        }
+    } else {
+        // stage the window: the q8_1 rows as they are, then block b of token t -> its codes at its piece, its scale
+        const int u = tid - S0;
+        if (u == 0) *reinterpret_cast<int*>(skg_smem + T * TS) = 0;
+        if ((reinterpret_cast<uintptr_t>(x) & 15) == 0) {
+            constexpr int XN = (T * TS / 16 + NS - 1) / NS;
+            uint4 xr[XN];
+#pragma unroll
+            for (int k = 0; k < XN; ++k)
+                if (u + k * NS < T * TS / 16) xr[k] = __ldg(reinterpret_cast<const uint4*>(x) + u + k * NS);
+#pragma unroll
+            for (int k = 0; k < XN; ++k)
+                if (u + k * NS < T * TS / 16) reinterpret_cast<uint4*>(skg_smem)[u + k * NS] = xr[k];
+        } else {
+            for (int i = u; i < T * TS / 4; i += NS)
+                reinterpret_cast<uint32_t*>(skg_smem)[i] = __ldg(reinterpret_cast<const uint32_t*>(x) + i);
+        }
+        asm volatile("bar.sync 1, %0;" ::"r"(NS) : "memory");
+#pragma unroll
+        for (int t0 = 0; t0 < T; t0 += NS / 128) {   // whole tokens a pass: each is read before it is rewritten
+            const int t = t0 + (u >> 7), b = u & 127;
+            uint8_t* const st = skg_smem + t * TS;
+            const bool on = u < NS / 128 * 128 && t < T;
+            uint32_t wd[9];
+            if (on) {
+#pragma unroll
+                for (int j = 0; j < 9; ++j) wd[j] = *reinterpret_cast<const uint32_t*>(st + 36 * b + 4 * j);
+            }
+            asm volatile("bar.sync 1, %0;" ::"r"(NS) : "memory");
+            if (on) {
+                const int cb = b >> 4, hb = (b >> 2) & 3, kb = b & 3;
+                const int Pb = skg::role_of(cb) * 8 + skg::slot_of(cb) * 4 + hb;
+                *reinterpret_cast<float*>(st + 4096 + (Pb * 4 + kb) * 4) = __half2float(__ushort_as_half((unsigned short) (wd[0] & 0xffffu)));
+                *reinterpret_cast<uint4*>(st + skg::unit_off(Pb, 2 * kb)) = make_uint4(wd[1], wd[2], wd[3], wd[4]);
+                *reinterpret_cast<uint4*>(st + skg::unit_off(Pb, 2 * kb + 1)) = make_uint4(wd[5], wd[6], wd[7], wd[8]);
+            }
+            if (t0 + NS / 128 < T) asm volatile("bar.sync 1, %0;" ::"r"(NS) : "memory");
+        }
     }
-    const float rscale = g < n0 + n1 ? __ldg(reinterpret_cast<const float*>(wm + (size_t) n_out * K) + row) : 0.0f;
-    float* y = second ? y1 : y0;
-    const int pred = C::pred(lane) & 31;
-    const bool first = C::step(lane) == 0;
+    __syncthreads();   // the window is staged
+    if (wave >= INF) {   // the later waves: after wave - INF's rows are in (their addresses wait on a shared zero read
+                         // after the barrier, so the compiler keeps the loads there)
+        asm volatile("bar.sync %0, %1;" ::"r"(2 + wave - INF), "r"(32 * (wave_n(wave - INF) + wave_n(wave))) : "memory");
+        pe += *reinterpret_cast<volatile int*>(skg_smem + T * TS);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            la[j] = __ldg(pe + 2 * j + odd);
+            lb[j] = __ldg(pe + 8 + 2 * j + odd);
+        }
+    }
+    const float rscale = __ldg(reinterpret_cast<const float*>(wm + (size_t) n_out * K) + row);
+    uint4 wv[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint4 send = odd ? la[j] : lb[j];
+        uint4 got;
+        got.x = __shfl_xor_sync(0xffffffffu, send.x, 4);
+        got.y = __shfl_xor_sync(0xffffffffu, send.y, 4);
+        got.z = __shfl_xor_sync(0xffffffffu, send.z, 4);
+        got.w = __shfl_xor_sync(0xffffffffu, send.w, 4);
+        wv[2 * j] = odd ? got : la[j];
+        wv[2 * j + 1] = odd ? lb[j] : got;
+    }
+    if (wave + INF < W) {   // this wave's rows are in: the wave INF on may go
+        const unsigned dep = wv[0].x ^ wv[1].y ^ wv[2].z ^ wv[3].w ^ wv[4].x ^ wv[5].y ^ wv[6].z ^ wv[7].w;
+        asm volatile("bar.arrive %0, %1;" ::"r"(2 + wave), "r"(32 * (wave_n(wave) + wave_n(wave + INF))), "r"(dep) : "memory");
+    }
+    const bool cont = role < 2 && s == 1;   // chunks 6, 7: chains q = 0, 1 go on from chunk 0, 1's lane
+    // the chains' sums, [group][r][t][q * 4 + h], past the window: a lane's chain is final but at chunks 0, 1
+    float* const fin = reinterpret_cast<float*>(skg_smem + T * TS + 16);
+    const bool fin_lane = role >= 2 || s == 1;
+    float* const fr = fin + (grp * 4 + r) * T * 24 + (role < 2 ? role : 2 * role - 2 + s) * 4 + h;
 #pragma unroll 1
-    for (int t0 = 0; t0 < T; t0 += TP) {
-        if (t0 > 0) __syncthreads();   // the pass before is read
-        for (int u = tid; u < TP * NB; u += kRowsPerCta * 32) {
-            const int tt = u / NB, b = u - tt * NB;
-            if (t0 + tt < T) {
-                const uint8_t* blk = x + ((size_t) (t0 + tt) * NB + b) * kQ81B;
-                dsc[tt][b] = __half2float(*reinterpret_cast<const __half*>(blk));
-                const uint32_t* q = reinterpret_cast<const uint32_t*>(blk + 4);
-                uint4 a0, a1;
-                a0.x = q[0]; a0.y = q[1]; a0.z = q[2]; a0.w = q[3];
-                a1.x = q[4]; a1.y = q[5]; a1.z = q[6]; a1.w = q[7];
-                *reinterpret_cast<uint4*>(&codes[tt][C::chunk_off(b / NBL, 2 * (b % NBL))]) = a0;
-                *reinterpret_cast<uint4*>(&codes[tt][C::chunk_off(b / NBL, 2 * (b % NBL) + 1)]) = a1;
-            }
+    for (int t = 0; t < T; ++t) {   // a token at a time (the registers: the weights are 32 of them)
+        const uint8_t* st = skg_smem + t * TS;
+        float dv[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint4 a0 = *reinterpret_cast<const uint4*>(st + skg::unit_off(P, 2 * k));
+            const uint4 a1 = *reinterpret_cast<const uint4*>(st + skg::unit_off(P, 2 * k + 1));
+            const uint4 b0 = wv[2 * k], b1 = wv[2 * k + 1];
+            int sd = __dp4a((int) b0.x, (int) a0.x, 0);
+            sd = __dp4a((int) b0.y, (int) a0.y, sd);
+            sd = __dp4a((int) b0.z, (int) a0.z, sd);
+            sd = __dp4a((int) b0.w, (int) a0.w, sd);
+            sd = __dp4a((int) b1.x, (int) a1.x, sd);
+            sd = __dp4a((int) b1.y, (int) a1.y, sd);
+            sd = __dp4a((int) b1.z, (int) a1.z, sd);
+            sd = __dp4a((int) b1.w, (int) a1.w, sd);
+            dv[k] = (float) sd;
         }
-        __syncthreads();
-        if (g < n0 + n1) {
-#pragma unroll
-            for (int tt = 0; tt < TP; ++tt) {
-                if (t0 + tt < T) {
-                    float dv[NBL];
-#pragma unroll
-                    for (int k = 0; k < NBL; ++k) {
-                        const uint4 a0 = *reinterpret_cast<const uint4*>(&codes[tt][C::chunk_off(lane, 2 * k)]);
-                        const uint4 a1 = *reinterpret_cast<const uint4*>(&codes[tt][C::chunk_off(lane, 2 * k + 1)]);
-                        const uint4 b0 = wv[2 * k], b1 = wv[2 * k + 1];
-                        int s = __dp4a((int) b0.x, (int) a0.x, 0);
-                        s = __dp4a((int) b0.y, (int) a0.y, s);
-                        s = __dp4a((int) b0.z, (int) a0.z, s);
-                        s = __dp4a((int) b0.w, (int) a0.w, s);
-                        s = __dp4a((int) b1.x, (int) a1.x, s);
-                        s = __dp4a((int) b1.y, (int) a1.y, s);
-                        s = __dp4a((int) b1.z, (int) a1.z, s);
-                        s = __dp4a((int) b1.w, (int) a1.w, s);
-                        dv[k] = (float) s;
-                    }
-                    float a = 0.0f;   // step 0: chunks 0..5 from 0
-#pragma unroll
-                    for (int k = 0; k < NBL; ++k) a = fmaf(dsc[tt][lane * NBL + k], dv[k], a);
-                    const float in = __shfl_sync(0xffffffffu, a, pred);
-                    if (!first) {   // step 1: chunks 6, 7 after chunks 0, 1
-                        a = in;
-#pragma unroll
-                        for (int k = 0; k < NBL; ++k) a = fmaf(dsc[tt][lane * NBL + k], dv[k], a);
-                    }
-                    part[warp][tt][lane] = a;
-                }
-            }
-            __syncwarp();
-            if (lane < TP && t0 + lane < T) {   // the logical warps' sums: dense_sk_kernel's order
-                const float* pw = part[warp][lane];
-                float h[4];
-#pragma unroll
-                for (int hb = 0; hb < 4; ++hb) {
-                    float v = pw[C::last(0, hb)];
-#pragma unroll
-                    for (int q = 1; q < C::Q; ++q) v += pw[C::last(q, hb)];
-                    h[hb] = v;
-                }
-                y[(size_t) (t0 + lane) * n_out + row] = __fmul_rn((h[0] + h[1]) + (h[2] + h[3]), rscale);
-            }
-            __syncwarp();
+        const float4 sc = *reinterpret_cast<const float4*>(st + 4096 + P * 16);
+        float a = fmaf(sc.x, dv[0], 0.0f);
+        a = fmaf(sc.y, dv[1], a);
+        a = fmaf(sc.z, dv[2], a);
+        a = fmaf(sc.w, dv[3], a);
+        const float in = __shfl_up_sync(0xffffffffu, a, 16);
+        if (cont) {
+            a = fmaf(sc.x, dv[0], in);
+            a = fmaf(sc.y, dv[1], a);
+            a = fmaf(sc.z, dv[2], a);
+            a = fmaf(sc.w, dv[3], a);
         }
+        if (fin_lane) fr[t * 24] = a;
+    }
+    __syncthreads();   // the chains' sums are in
+    // role 0's lane 4 t + r: row r, token t: h = chain(0, h) + .. + chain(5, h), then (h0 + h1) + (h2 + h3), the row scale
+    const int t = lane >> 2;
+    if (role == 0 && t < T && live) {
+        const float* pw = fin + ((grp * 4 + r) * T + t) * 24;
+        float hv[4];
+#pragma unroll
+        for (int hb = 0; hb < 4; ++hb) {
+            float v = pw[hb];
+#pragma unroll
+            for (int qq = 1; qq < 6; ++qq) v += pw[qq * 4 + hb];
+            hv[hb] = v;
+        }
+        float* y = second ? y1 : y0;
+        y[(size_t) t * n_out + row] = __fmul_rn((hv[0] + hv[1]) + (hv[2] + hv[3]), rscale);
     }
 }
+#ifndef SKG_G
+#define SKG_G(T) 7
+#endif
 template <int T>
-void launch_sk8(const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
-    dense_sk8_kernel<T><<<dim3((unsigned) ((n0 + n1) / kRowsPerCta)), dim3(kRowsPerCta * 32), 0, s>>>(
+void launch_skg(const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
+    constexpr int G = SKG_G(T);
+    constexpr int bytes = T * skg::kTS + 16 + G * 4 * T * 24 * 4;
+    static_assert(bytes <= 96 * 1024, "the window and the chains' sums fit a CTA's shared memory");
+    constexpr int kMaxDevices = 16;   // the attributes belong to the device's copy of the kernel
+    static std::atomic<bool> done[kMaxDevices];
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    if (dev < 0 || dev >= kMaxDevices || !done[dev].load(std::memory_order_acquire)) {
+        if (bytes > 48 * 1024) (void) cudaFuncSetAttribute(dense_skg_kernel<T, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        if (dev >= 0 && dev < kMaxDevices) done[dev].store(true, std::memory_order_release);
+    }
+    const int groups = (n0 + n1) / 4;
+    dense_skg_kernel<T, G><<<dim3((unsigned) ((groups + G - 1) / G)), dim3(128 * G), (size_t) bytes, s>>>(
         (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
 }
 #endif  // BASALT_VOLTA
@@ -613,11 +721,17 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
             default: break;
         }
     }
-    if constexpr (CH == 8) {   // basalt-volta: K = 4096 windows of six to eight columns in dense_sk8_kernel, the same bits
-        switch (ncols) {
-            case 6: launch_sk8<6>(w0, y0, n0, w1, y1, n1, x, s); return;
-            case 7: launch_sk8<7>(w0, y0, n0, w1, y1, n1, x, s); return;
-            case 8: launch_sk8<8>(w0, y0, n0, w1, y1, n1, x, s); return;
+    if constexpr (CH == 8) {   // basalt-volta: K = 4096 windows of one to eight columns in dense_skg_kernel, the same bits
+        // (a projection of few rows fills few of its CTAs: the tile kernel there)
+        if (rows >= 1024) switch (ncols) {
+            case 1: launch_skg<1>(w0, y0, n0, w1, y1, n1, x, s); return;
+            case 2: launch_skg<2>(w0, y0, n0, w1, y1, n1, x, s); return;
+            case 3: launch_skg<3>(w0, y0, n0, w1, y1, n1, x, s); return;
+            case 4: launch_skg<4>(w0, y0, n0, w1, y1, n1, x, s); return;
+            case 5: launch_skg<5>(w0, y0, n0, w1, y1, n1, x, s); return;
+            case 6: launch_skg<6>(w0, y0, n0, w1, y1, n1, x, s); return;
+            case 7: launch_skg<7>(w0, y0, n0, w1, y1, n1, x, s); return;
+            case 8: launch_skg<8>(w0, y0, n0, w1, y1, n1, x, s); return;
             default: break;
         }
     }
