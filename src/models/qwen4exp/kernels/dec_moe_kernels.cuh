@@ -62,8 +62,13 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
             a.plan->counts[2] = npeers;
             a.plan->counts[3] = s_ncpu;
         }
+#ifdef BASALT_VOLTA
+        // basalt-volta: one block count instead of every thread walking the n kinds (the same integer)
+        const int ne = __syncthreads_count(tid < n && s_kind[tid] == 0);
+#else
         int ne = 0;
         for (int j = 0; j < n; ++j) ne += s_kind[j] == 0;
+#endif
         if (tid == 0) {
             DmRing* r = a.ring_m;
             r->n_tok = a.n_tok;
@@ -75,7 +80,21 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         dm_xring_headers(a, s_ids, s_kind, n, tid, s_nx, ne, s_ncpu);
     } else if (blockIdx.x == 0) {
         DmPlan* p = a.plan;
+#ifdef BASALT_VOLTA
+        // basalt-volta: dm_group_keys' plan (four keys a load, the group and entry offsets by one warp scan) instead of
+        // dm_group's serial walks over the earlier entries: the same groups, starts and places (dm_group_keys' contract)
+        {
+            __shared__ __align__(16) int32_t s_key[kDmCap];
+            static_assert(kDmThreads == kDmCap, "one key a thread");
+            s_key[tid] = tid < n && s_kind[tid] == 0 ? s_ids[tid] : -1;
+            __syncthreads();
+            int first = tid, rank = 0;
+            dm_group_keys(s_key, n, tid, s_first, s_cnt, s_gstart, s_gidx, p->start, &s_ng, &s_ne, first, rank);
+            s_pos[tid] = s_key[tid] >= 0 ? s_gstart[first] + rank : -1;
+        }
+#else
         dm_group(s_ids, s_kind, n, 0, tid, s_first, s_cnt, s_gstart, s_gidx, s_pos, p->start, &s_ng, &s_ne);
+#endif
         if (tid < n) {
             const int32_t kd = s_kind[tid];
             p->kind[tid] = kd;

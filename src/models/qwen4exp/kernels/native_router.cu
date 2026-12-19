@@ -102,9 +102,22 @@ __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32
     for (int rank = 0; rank < KT; ++rank) {
         // the warp's largest value, the lowest expert on a tie: two integer reductions on the heads' ordered bits (a value
         // here is a softmax probability or -FLT_MAX, never a NaN or a denormal, so the bits order as the floats)
+#ifdef BASALT_VOLTA
+        // basalt-volta: no redux on sm_70 - one butterfly over the whole 64-bit key (the largest value's ordered bits,
+        // then the largest ~expert, i.e. the lowest expert on a tie) instead of two dependent 32-bit ones: the same pick
+        unsigned long long km = key[0];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const unsigned long long ko = __shfl_xor_sync(0xffffffffu, km, o);
+            km = ko > km ? ko : km;
+        }
+        const uint32_t top = (uint32_t) (km >> 32);
+        const int expert = (int) ~(uint32_t) km;
+#else
         const uint32_t head = (uint32_t) (key[0] >> 32);
         const uint32_t top = __reduce_max_sync(0xffffffffu, head);
         const int expert = (int) __reduce_min_sync(0xffffffffu, head == top ? ~(uint32_t) key[0] : 0xffffffffu);
+#endif
         const float best = ordered_float(top);
         if ((expert & 31) == lane) {
 #pragma unroll

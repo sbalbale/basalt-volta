@@ -291,7 +291,14 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         core::end_engine(1);
     }
     if (reach > fit)   // past the register kernel's reach
+#ifdef BASALT_VOLTA   // basalt-volta: the same ids from about one read of each row (qsa_select_topk_volta.cuh)
+    {
+        if (!qv_topk_launch(scores, steps, nq, max_blocks, cap, ids, (cudaStream_t) stream))
+            block_topk_wide_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    }
+#else
         block_topk_wide_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+#endif   // basalt-volta
     else
     if (reach <= (int64_t) TK_T * TK_PER)
         block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
