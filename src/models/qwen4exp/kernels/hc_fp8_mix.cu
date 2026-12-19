@@ -132,15 +132,6 @@ struct Read {
 bool stream_stages(const Read& r, Mode mode) { return mode != Mode::None || r.in.R_out != r.in.R; }
 
 void launch_stream_down(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
-#ifdef BASALT_VOLTA
-    static const bool dbg_set = [] {
-        const char* e = std::getenv("BASALT_VOLTA_HCDBG");
-        const int v = e ? std::atoi(e) : 0;
-        if (v) cudaMemcpyToSymbol(g_volta_hcdbg, &v, sizeof v);
-        return true;
-    }();
-    (void) dbg_set;
-#endif
     const int m = r.in.columns;
     const bool stage = stream_stages(r, mode);
     float* values = s.partials;   // [m][R] the SiLU outputs
