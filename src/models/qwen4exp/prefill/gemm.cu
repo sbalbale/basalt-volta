@@ -377,7 +377,7 @@ bool Gemm::prepare_handle(std::string& err) {
     };
     if (!have_mem || !detail::ple_warm_fits(free_b, warm_need(4096))) return true;
 #ifdef BASALT_VOLTA
-    if (bf16s_on()) return true;   // the PLE products run on bf16s_volta.cuh: no cuBLAS kernel to load
+    // (warm-ups kept: windows under 64 tokens still use cuBLAS)
 #endif
     std::vector<int64_t> warm_t = {4096};
     for (const int64_t t : {16384, 32768}) {
@@ -415,7 +415,7 @@ bool Gemm::prepare_handle(std::string& err) {
 
 void Gemm::warm_ple_products(int64_t rows) {
 #ifdef BASALT_VOLTA
-    if (bf16s_on()) return;
+    // (warm-ups kept: windows under 64 tokens still use cuBLAS)
 #endif
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -559,7 +559,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                    float beta, const char* what) {
 #ifdef BASALT_VOLTA
-    if (type == CUDA_R_16BF && bf16s_on()) {   // every width, the thin products (routers, gates) too
+    if (type == CUDA_R_16BF && bf16s_on() && T >= 64) {   // T<64: decode-sized windows keep the previous path   // every width, the thin products (routers, gates) too
         bf16s::Seg sg{W, Y, ldy, (int) N, 0};
         if (workspace_ != nullptr && bf16s::fits(X, &sg, 1, T, K, beta, ws_bytes_)) {
             bf16s::Guard gd;
@@ -662,7 +662,7 @@ void Gemm::bf16_multi(const uint16_t* X, const BF16Seg* segs, int n, int64_t T, 
         return;
     }
 #ifdef BASALT_VOLTA
-    if (bf16s_on()) {
+    if (bf16s_on() && T >= 64) {
         bf16s::Seg bs[3];
         for (int i = 0; i < n; ++i) bs[i] = {segs[i].W, segs[i].Y, segs[i].ldy > 0 ? segs[i].ldy : segs[i].N, (int) segs[i].N, 0};
         if (workspace_ != nullptr && bf16s::fits(X, bs, n, T, K, 0.0f, ws_bytes_)) {
