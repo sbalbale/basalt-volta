@@ -70,7 +70,8 @@ __device__ __forceinline__ unsigned max_abs8(const uint4& v) {
 constexpr int kShiftRegs = 8;   // 16-byte words a lane holds (K <= 2048 read once)
 __global__ void __launch_bounds__(256) shift_kernel(const uint16_t* __restrict__ M, int rows, int K, int row_off,
                                                     int* __restrict__ shift, int* __restrict__ list,
-                                                    int* __restrict__ count, uint16_t* __restrict__ codes) {
+                                                    int* __restrict__ count, uint16_t* __restrict__ codes,
+                                                    float* __restrict__ norm) {
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= rows) return;
     const uint4* p = reinterpret_cast<const uint4*>(M + (int64_t) row * K);
@@ -78,15 +79,34 @@ __global__ void __launch_bounds__(256) shift_kernel(const uint16_t* __restrict__
     const int n8 = K / 8;
     uint4 v[kShiftRegs];
     unsigned mx = 0;
+    float ss = 0.0f;   // the row's sum of squares (norm only: the router guard's bound)
+    const auto sq8 = [&](const uint4& u) {
+        if (norm == nullptr) return;
+        const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float a = __uint_as_float(w[q] << 16), b = __uint_as_float(w[q] & 0xffff0000u);
+            ss = fmaf(a, a, fmaf(b, b, ss));
+        }
+    };
 #pragma unroll
     for (int i = 0; i < kShiftRegs; ++i) {
         const int c = lane + 32 * i;
         v[i] = c < n8 ? __ldg(p + c) : make_uint4(0, 0, 0, 0);
         mx = max(mx, max_abs8(v[i]));
+        sq8(v[i]);
     }
-    for (int c = lane + 32 * kShiftRegs; c < n8; c += 32) mx = max(mx, max_abs8(__ldg(p + c)));
+    for (int c = lane + 32 * kShiftRegs; c < n8; c += 32) {
+        const uint4 u = __ldg(p + c);
+        mx = max(mx, max_abs8(u));
+        sq8(u);
+    }
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) mx = max(mx, (unsigned) __shfl_xor_sync(0xffffffffu, mx, o));
+    for (int o = 16; o > 0; o >>= 1) {
+        mx = max(mx, (unsigned) __shfl_xor_sync(0xffffffffu, mx, o));
+        ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    }
+    if (norm != nullptr && lane == 0) norm[row_off + row] = sqrtf(ss);
     const int e = (int) (mx >> 7) - 127;   // the largest |value|'s exponent (biased 0: subnormal, very small)
     const int s = mx == 0 ? 0 : min(100, max(-100, 15 - e));
     const float sc = pow2f(s);
@@ -312,9 +332,129 @@ __global__ void __launch_bounds__(256) fallback_kernel(const __grid_constant__ A
     }
 }
 
+// The router guard.  A token whose k-th and (k+1)-th largest logits are within 2 * rel * |x_t| * max_n |w_n| of each
+// other (Cauchy-Schwarz bounds sum |x w|; rel = 2^-16 is ~40x the largest deviation of these sums from the previous
+// path's seen, relative to sum |x w|) is listed and its logits are recomputed with the previous path's arithmetic, bit
+// for bit (relogit_kernel): every other token's top-k set is the previous path's.  A warp a token.
+constexpr int kGuardMaxN = 512;
+template <int PL>
+__global__ void __launch_bounds__(256) tie_kernel(const float* __restrict__ Y, int64_t ldy, int T, int n, int k,
+                                                  const float* __restrict__ xn, const float* __restrict__ wn, float rel,
+                                                  int* __restrict__ list, int* __restrict__ count) {
+    const int t = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (t >= T) return;
+    float v[PL];
+    float wmax = 0.0f;
+    bool nan = false;
+#pragma unroll
+    for (int i = 0; i < PL; ++i) {
+        const int e = lane + 32 * i;
+        v[i] = e < n ? Y[(int64_t) t * ldy + e] : -INFINITY;
+        nan |= v[i] != v[i];
+        if (e < n) wmax = fmaxf(wmax, wn[e]);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffffu, wmax, o));
+    float lk = 0.0f, lk1 = 0.0f;
+    for (int r = 0; r <= k; ++r) {   // the r-th largest, removed in turn (equal values: the smaller index first)
+        float m = v[0];
+        int at = 0;
+#pragma unroll
+        for (int i = 1; i < PL; ++i)
+            if (v[i] > m) { m = v[i]; at = i; }
+        int who = lane + 32 * at;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float m2 = __shfl_xor_sync(0xffffffffu, m, o);
+            const int w2 = __shfl_xor_sync(0xffffffffu, who, o);
+            if (m2 > m || (m2 == m && w2 < who)) { m = m2; who = w2; }
+        }
+#pragma unroll
+        for (int i = 0; i < PL; ++i)
+            if (lane + 32 * i == who) v[i] = -INFINITY;
+        if (r == k - 1) lk = m;
+        lk1 = m;
+    }
+    const bool tie = __any_sync(0xffffffffu, nan) || !(lk - lk1 > 2.0f * rel * xn[t] * wmax);
+    if (lane == 0 && tie) list[atomicAdd(count, 1)] = t;
+}
+// The listed tokens' logits as the previous path computed them: a router of at most 256 rows went through the thin
+// kernel (src/models/qwen4exp/prefill/gemm.cu), whose m16n8k16 BF16 emulation (volta_compat.cuh) is one FP32 fmaf
+// chain per output over K in blocks of 16, k = 0, 1, 8, 9, 2, 3, 10, 11, ... in each.  A block: 4 tokens, a thread per
+// expert, K in 64-value stages through shared memory.
+constexpr int kRelogitTB = 2, kRelogitMaxN = 256;
+__global__ void __launch_bounds__(256) relogit_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
+                                                      float* __restrict__ Y, int64_t ldy, int n, int K,
+                                                      const int* __restrict__ list, const int* __restrict__ count) {
+    constexpr int TB = kRelogitTB, PW = 33;   // a row's 32 BF16 pairs + 1 pad word
+    const int cnt = *count, base = blockIdx.x * TB, tid = threadIdx.x;
+    if (base >= cnt) return;
+    __shared__ uint32_t ws[kRelogitMaxN * PW];
+    __shared__ uint32_t xs[TB * 32];
+    __shared__ int tok[TB];
+    if (tid < TB) tok[tid] = base + tid < cnt ? list[base + tid] : -1;
+    __syncthreads();
+    float acc[TB];
+#pragma unroll
+    for (int t = 0; t < TB; ++t) acc[t] = 0.0f;
+    // the next stage's 16-byte words in registers while this one is summed
+    uint4 wn[8], xn = make_uint4(0, 0, 0, 0);
+    const auto fetch = [&](int k0) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int i = tid + 256 * j, e = i >> 3, h = i & 7;
+            wn[j] = e < n ? __ldg(reinterpret_cast<const uint4*>(W + (int64_t) e * K + k0 + h * 8)) : make_uint4(0, 0, 0, 0);
+        }
+        if (tid < TB * 8) {
+            const int t = tid >> 3, h = tid & 7;
+            xn = tok[t] >= 0 ? __ldg(reinterpret_cast<const uint4*>(X + (int64_t) tok[t] * K + k0 + h * 8)) : make_uint4(0, 0, 0, 0);
+        }
+    };
+    fetch(0);
+    for (int k0 = 0; k0 < K; k0 += 64) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int i = tid + 256 * j, e = i >> 3, h = i & 7;
+            if (e < n) {
+                uint32_t* d = ws + e * PW + h * 4;
+                d[0] = wn[j].x; d[1] = wn[j].y; d[2] = wn[j].z; d[3] = wn[j].w;
+            }
+        }
+        if (tid < TB * 8) {
+            uint32_t* d = xs + (tid >> 3) * 32 + (tid & 7) * 4;
+            d[0] = xn.x; d[1] = xn.y; d[2] = xn.z; d[3] = xn.w;
+        }
+        __syncthreads();
+        if (k0 + 64 < K) fetch(k0 + 64);
+        if (tid < n) {
+#pragma unroll
+            for (int b = 0; b < 4; ++b)          // the stage's 16-value blocks
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint32_t w0 = ws[tid * PW + b * 8 + q], w1 = ws[tid * PW + b * 8 + q + 4];
+#pragma unroll
+                    for (int t = 0; t < TB; ++t) {
+                        const uint32_t x0 = xs[t * 32 + b * 8 + q], x1 = xs[t * 32 + b * 8 + q + 4];
+                        float a = acc[t];
+                        a = fmaf(__uint_as_float(x0 << 16), __uint_as_float(w0 << 16), a);
+                        a = fmaf(__uint_as_float(x0 & 0xffff0000u), __uint_as_float(w0 & 0xffff0000u), a);
+                        a = fmaf(__uint_as_float(x1 << 16), __uint_as_float(w1 << 16), a);
+                        a = fmaf(__uint_as_float(x1 & 0xffff0000u), __uint_as_float(w1 & 0xffff0000u), a);
+                        acc[t] = a;
+                    }
+                }
+        }
+        __syncthreads();
+    }
+    if (tid < n)
+#pragma unroll
+        for (int t = 0; t < TB; ++t)
+            if (tok[t] >= 0) Y[(int64_t) tok[t] * ldy + tid] = acc[t];
+}
+
 // ---- host side
-// the workspace: counts, the shifts and lists of the tokens and rows, then (coded) W's codes
-inline size_t meta_bytes(int64_t T, int64_t Nv) { return ((256 + (size_t) (2 * T + 2 * Nv) * sizeof(int)) + 255) & ~(size_t) 255; }
+// the workspace: counts, the shifts, bad lists, norms and tie list of the tokens and rows, then (coded) W's codes
+inline size_t meta_bytes(int64_t T, int64_t Nv) { return ((256 + (size_t) (5 * T + 3 * Nv) * sizeof(int)) + 255) & ~(size_t) 255; }
 inline bool coded(int64_t Nv) { return Nv <= kCodedMaxN; }
 inline size_t ws_bytes(int64_t T, int64_t Nv, int64_t K) {
     return meta_bytes(T, Nv) + (coded(Nv) ? (size_t) Nv * K * sizeof(uint16_t) : 0);
@@ -348,8 +488,18 @@ inline bool fits(const uint16_t* X, const Seg* segs, int n, int64_t T, int64_t K
     return Nv < (1 << 30) && ws_bytes(T, Nv, K) <= ws;
 }
 
+// the router guard of a launch: segment 0 is a router of n <= 256 experts choosing k (else no guard); after run, list[0 ..
+// *count) are the tokens whose logits the caller recomputes (device memory in the workspace)
+struct Guard {
+    int k = 0;
+    float rel = 1.0f / 65536.0f;
+    int* list = nullptr;
+    int* count = nullptr;
+};
+
 // segs[i].row0 is filled here.  ws: device scratch of ws_bytes(T, Nv, K), free for the launch's duration on st.
-inline void run(const uint16_t* X, Seg* segs, int n, int64_t T, int64_t K, float beta, void* ws, cudaStream_t st) {
+inline void run(const uint16_t* X, Seg* segs, int n, int64_t T, int64_t K, float beta, void* ws, cudaStream_t st,
+                Guard* guard = nullptr) {
     Args p{};
     p.X = X;
     int Nv = 0;
@@ -368,15 +518,20 @@ inline void run(const uint16_t* X, Seg* segs, int n, int64_t T, int64_t K, float
     int* wsh = xs + T;
     int* lx = wsh + Nv;
     int* lw = lx + T;
+    float* xn = reinterpret_cast<float*>(lw + Nv);
+    float* wn = xn + T;
+    int* tl = reinterpret_cast<int*>(wn + Nv);
+    // the previous path of such a router was the thin kernel (at most 256 rows, K in 64-value steps): relogit_kernel's bits
+    const bool g = guard != nullptr && guard->k > 0 && segs[0].N <= kRelogitMaxN && K % 64 == 0 && guard->k < segs[0].N;
     uint16_t* codes = coded(Nv) ? reinterpret_cast<uint16_t*>(static_cast<unsigned char*>(ws) + meta_bytes(T, Nv)) : nullptr;
     p.xs = xs;
     p.ws = wsh;
     p.codes = codes;
-    cudaMemsetAsync(counts, 0, 2 * sizeof(int), st);
-    shift_kernel<<<(unsigned) ((T + 7) / 8), 256, 0, st>>>(X, (int) T, (int) K, 0, xs, lx, counts, nullptr);
+    cudaMemsetAsync(counts, 0, 3 * sizeof(int), st);
+    shift_kernel<<<(unsigned) ((T + 7) / 8), 256, 0, st>>>(X, (int) T, (int) K, 0, xs, lx, counts, nullptr, g ? xn : nullptr);
     for (int i = 0; i < n; ++i)
         shift_kernel<<<(unsigned) ((segs[i].N + 7) / 8), 256, 0, st>>>(segs[i].W, segs[i].N, (int) K, segs[i].row0, wsh, lw,
-                                                                         counts + 1, codes);
+                                                                         counts + 1, codes, g ? wn : nullptr);
     if (codes != nullptr) {   // a CTA takes every row: X read and coded once
         switch ((Nv + 63) / 64) {
             case 1: launch_cfg<Cfg<1, 4, 32, true>>(p, st); break;
@@ -389,6 +544,20 @@ inline void run(const uint16_t* X, Seg* segs, int n, int64_t T, int64_t K, float
         launch_cfg<Cfg<2, 4, 32, false>>(p, st);
     }
     fallback_kernel<<<160, 256, 0, st>>>(p, lx, lw, counts);
+    if (g) {
+        const unsigned tb = (unsigned) ((T + 7) / 8);
+        if (segs[0].N <= 256)
+            tie_kernel<8><<<tb, 256, 0, st>>>(segs[0].Y, segs[0].ldy, (int) T, segs[0].N, guard->k, xn, wn, guard->rel, tl, counts + 2);
+        else
+            tie_kernel<16><<<tb, 256, 0, st>>>(segs[0].Y, segs[0].ldy, (int) T, segs[0].N, guard->k, xn, wn, guard->rel, tl, counts + 2);
+        relogit_kernel<<<(unsigned) ((T + kRelogitTB - 1) / kRelogitTB), 256, 0, st>>>(X, segs[0].W, segs[0].Y, segs[0].ldy,
+                                                                                       segs[0].N, (int) K, tl, counts + 2);
+        guard->list = tl;
+        guard->count = counts + 2;
+    } else if (guard != nullptr) {
+        guard->list = nullptr;
+        guard->count = nullptr;
+    }
 }
 
 }  // namespace basalt::prefill::bf16s

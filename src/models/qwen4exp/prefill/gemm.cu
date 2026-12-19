@@ -559,10 +559,12 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                    float beta, const char* what) {
 #ifdef BASALT_VOLTA
-    if (type == CUDA_R_16BF && bf16s_on() && !thin_fits(X, W, N, K, beta)) {
+    if (type == CUDA_R_16BF && bf16s_on()) {   // every width, the thin products (routers, gates) too
         bf16s::Seg sg{W, Y, ldy, (int) N, 0};
         if (workspace_ != nullptr && bf16s::fits(X, &sg, 1, T, K, beta, ws_bytes_)) {
-            bf16s::run(X, &sg, 1, T, K, beta, workspace_, (cudaStream_t) stream_);
+            bf16s::Guard gd;
+            gd.k = topk_guard_;
+            bf16s::run(X, &sg, 1, T, K, beta, workspace_, (cudaStream_t) stream_, topk_guard_ > 0 && beta == 0.0f ? &gd : nullptr);
             const cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess) {
                 basalt::log::error("basalt", "prefill gemm: bf16s product: %s", cudaGetErrorString(e));
@@ -659,6 +661,23 @@ void Gemm::bf16_multi(const uint16_t* X, const BF16Seg* segs, int n, int64_t T, 
         for (int i = 0; i < n; ++i) bf16_w(X, segs[i].W, segs[i].Y, T, segs[i].N, K, segs[i].ldy);
         return;
     }
+#ifdef BASALT_VOLTA
+    if (bf16s_on()) {
+        bf16s::Seg bs[3];
+        for (int i = 0; i < n; ++i) bs[i] = {segs[i].W, segs[i].Y, segs[i].ldy > 0 ? segs[i].ldy : segs[i].N, (int) segs[i].N, 0};
+        if (workspace_ != nullptr && bf16s::fits(X, bs, n, T, K, 0.0f, ws_bytes_)) {
+            bf16s::Guard gd;
+            gd.k = topk_guard_;   // segment 0 is the router when the caller asked for the guard
+            bf16s::run(X, bs, n, T, K, 0.0f, workspace_, (cudaStream_t) stream_, topk_guard_ > 0 ? &gd : nullptr);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) {
+                basalt::log::error("basalt", "prefill gemm: bf16s products: %s", cudaGetErrorString(e));
+                std::exit(1);
+            }
+            return;
+        }
+    }
+#endif
     ThinSegs sg{};
     sg.n = n;
     for (int i = 0; i < n; ++i) {
