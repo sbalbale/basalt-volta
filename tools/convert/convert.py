@@ -27,7 +27,8 @@ Inputs
                      (BASE's vocabulary must be the GGUF's; an unused id may be [PADn] in one and <|reserved_token_n|> in
                      the other); replaces --mmproj, --mtp-*, --draft-vocab and --dspark. A tensor with a section of its own
                      (the Engram table) whose shard stops after its header is copied from BASE's section of the same
-                     tensor. An MTP layer whose hyper-connection matrices only BASE's hc_fp8 holds is left out
+                     tensor. An MTP layer whose hyper-connection matrices only BASE's hc_fp8 holds (a --one-copy BASE)
+                     gets them back in mtp/dense as BF16 decoded from hc_fp8 (E4M3 x row scale), so hc8 covers it
   --mmproj FILE      the vision projector GGUF (required unless --no-vision)
   --hf-dir DIR       hy_v4_flash only: the tencent/Hy4-flash directory (LICENSE and config.json are embedded, the
                      weights are not read); the pack is the GGUF's tensors as they are, with the next-n block as mtp/*
@@ -185,7 +186,7 @@ import qwen4moe_spec as Q4  # noqa: E402
 import tiktoken_tokenizer as TT  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile, ModelWriter  # noqa: E402
 from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, mtp_lost_matrices,  # noqa: E402
-                         mtp_lost_note, source_record)
+                         mtp_restored, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
                             splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
 from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
@@ -418,9 +419,15 @@ def convert(a) -> None:
             if base is not None:
                 prefixes = ("vision/", "dspark/") if mtp_gguf is not None else ("mtp/", "vision/", "dspark/")
                 if mtp_lost:
-                    print(mtp_lost_note(a.sections_from), flush=True)
+                    # a --one-copy BASE: its MTP layer's hyper-connection matrices are only in hc_fp8 (not copied); they
+                    # go back into mtp/dense as BF16, which the hc8 section below then covers as it does every other pack's
+                    print(f"note: {a.sections_from}'s MTP layer keeps {len(mtp_lost)} hyper-connection matrices only in "
+                          "hc_fp8 (a --one-copy pack): mtp/dense gets them back as BF16 decoded from hc_fp8", flush=True)
+                    restored = dict(zip(("mtp/dense", "mtp/dense.index"),
+                                        mtp_restored(base, mtp_lost, base_meta["hc_fp8"]["tensors"])))
                 for name in base.names():
-                    if mtp_lost and name in MTP_LAYER_SECTIONS:
+                    if mtp_lost and name in restored:
+                        job.bytes(name, restored[name])
                         continue
                     # the block drafters (hy4flash's DFly 2, qwen4exp's DFlash 2) read the model's own hidden states and
                     # tokens, so a pack of the same model takes them as they are
@@ -501,8 +508,10 @@ def convert(a) -> None:
                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
                 **({"dflash2": base_meta["dflash2"]} if base is not None and "dflash2" in base_meta else {}),
             }
-            if mtp_lost:
-                meta["mtp"] = None   # the MTP layer was left out
+            if mtp_lost:   # the MTP layer's matrices decoded from BASE's hc_fp8
+                meta["mtp"] = {**(base_meta.get("mtp") or {}), "restored_from_hc_fp8": {
+                    "tensors": mtp_lost, "form": "bf16: E4M3 code x the row's BF16 scale, rounded to BF16 (nearest even), "
+                                                 "appended to BASE's mtp/dense"}}
             if mtp_gguf is not None:
                 meta["mtp"] = {"source": "gguf", "layers": mtp_ids, "format": "as stored in the GGUF",
                                "sections": list(MTP_LAYER_SECTIONS),

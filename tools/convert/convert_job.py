@@ -152,6 +152,39 @@ def mtp_lost_matrices(base: ModelFile, base_meta: dict) -> list[str]:
     return sorted(n for n in fp8 if n.startswith("mtp.") and n not in have)
 
 
+def mtp_restored(base: ModelFile, lost: list[str], hc_fp8: dict) -> tuple[bytes, bytes]:
+    """BASE's mtp/dense and mtp/dense.index with the matrices `lost` (mtp_lost_matrices) put back as BF16, each decoded
+    from BASE's hc_fp8 copy (`hc_fp8`: its meta record's tensors): its E4M3 codes times its row's BF16 scale, the product
+    rounded to BF16 (nearest even), appended at the next multiple of 256. These are the bf16 rows a pack without
+    --one-copy keeps and the hc8 section is built from; every tensor BASE's mtp/dense held keeps its bytes and offset."""
+    import numpy as np
+    path, hc_at, hc_size = base.at("hc_fp8")
+    e4m3 = S.fp8_e4m3_table()
+    dense = bytearray(base.read("mtp/dense"))
+    index = base.read("mtp/dense.index").decode("utf-8")
+    if index and not index.endswith("\n"):
+        index += "\n"
+    with open(path, "rb") as f:
+        for name in lost:
+            e = hc_fp8[name]
+            rows, cols = int(e["rows"]), int(e["cols"])
+            if e["codes"] + rows * cols > hc_size or e["scales"] + 2 * rows > hc_size:
+                die(f"hc_fp8: {name} lies outside the section")
+            f.seek(hc_at + e["codes"])
+            codes = np.frombuffer(f.read(rows * cols), np.uint8).reshape(rows, cols)
+            f.seek(hc_at + e["scales"])
+            scales = (np.frombuffer(f.read(2 * rows), "<u2").astype(np.uint32) << 16).view(np.float32)
+            x = np.ascontiguousarray(e4m3[codes] * scales[:, None], dtype=np.float32)
+            if not np.isfinite(x).all():
+                die(f"hc_fp8: {name} decodes to a non-finite value")
+            u = x.view(np.uint32)
+            bf = ((u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype("<u2")
+            dense += b"\0" * ((-len(dense)) % 256)
+            index += f"{name[len('mtp.'):]} bf16 {rows} {cols} {len(dense)} {bf.nbytes}\n"
+            dense += bf.tobytes()
+    return bytes(dense), index.encode("utf-8")
+
+
 def mtp_lost_note(pack) -> str:
     """The note printed when mtp_lost_matrices is not empty."""
     return (f"note: {pack}'s MTP layer keeps its hyper-connection matrices only in hc_fp8 (a --one-copy pack), which is "
