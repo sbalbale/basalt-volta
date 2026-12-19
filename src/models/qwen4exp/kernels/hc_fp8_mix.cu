@@ -188,9 +188,43 @@ void launch_stream(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
 
 // `dependent`: down_small starts during the combine (its weight tiles load while the combine runs); otherwise it is a
 // plain launch after it
+#ifdef BASALT_VOLTA
+// basalt-volta: down_small's raw partials without TMA: partial[(token * Parts + part) * Rank + row] = the K segment's
+// E4M3 code products (exact) summed in fp32.  A warp a rank row and segment, 16 bytes a lane, every token of the window.
+template <class Sg>
+__global__ __launch_bounds__(256) void volta_down_partials(const std::uint8_t* __restrict__ codes,
+                                                           const std::uint8_t* __restrict__ wcodes, float* partials, int m) {
+    constexpr int SK = Sg::kSegmentK;   // 512
+    static_assert(SK == 32 * 16, "a lane takes 16 bytes of the segment");
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int part = blockIdx.x % Sg::kSegmentPartitions, row = blockIdx.x / Sg::kSegmentPartitions * 8 + w;
+    const uint4 wq = __ldg(reinterpret_cast<const uint4*>(wcodes + (std::size_t) row * Sg::kTotal + part * SK + lane * 16));
+    const unsigned ww[4] = {wq.x, wq.y, wq.z, wq.w};
+    float wv[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) wv[i] = ::volta::e4m3_val((ww[i >> 2] >> (8 * (i & 3))) & 0xffu);
+    for (int t = 0; t < m; ++t) {
+        const uint4 xq = __ldg(reinterpret_cast<const uint4*>(codes + (std::size_t) t * Sg::kTotal + part * SK + lane * 16));
+        const unsigned xw[4] = {xq.x, xq.y, xq.z, xq.w};
+        float a = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) a = fmaf(wv[i], ::volta::e4m3_val((xw[i >> 2] >> (8 * (i & 3))) & 0xffu), a);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        if (lane == 0) partials[((std::size_t) t * Sg::kSegmentPartitions + part) * Sg::kRank + row] = a;
+    }
+}
+#endif
+
 template <class Sg, int T, int Stages, bool Inject>
 void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool dependent) {
     const int m = r.in.columns;
+#ifdef BASALT_VOLTA
+    (void) dependent;
+    volta_down_partials<Sg><<<G::kRank / 8 * Sg::kSegmentPartitions, 256, 0, stream>>>(s.codes, r.down.codes, s.partials, m);
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+    if (false) {
+#endif
     using D = SmallDownSchedule<Sg, T, Stages>;
     const Fp8TmaDescriptors maps{fp8_tma_map(s.codes, m, G::kTotal, D::kBlockTokens, D::kBlockK),
                                  fp8_tma_map(r.down.codes, G::kRank, G::kTotal, D::kBlockRows, D::kBlockK)};
@@ -202,6 +236,9 @@ void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool
     else
         kernel<<<grid, D::kThreads, bytes, stream>>>(maps, s.partials, m);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
+#ifdef BASALT_VOLTA
+    }
+#endif
     // The reduction consumes only partials and controls: its output replaces down's codes.
     const int controls = down_control_elements<Sg>(m, Inject);
     FP8_TMA_CUDA_CHECK(launch_dependent({dim3(G::kRank / Sg::kUpGroup, m), dim3(Sg::kUpGroup), 0, stream},
@@ -260,7 +297,7 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bo
 #ifdef BASALT_VOLTA
 // basalt-volta: no TMA (down_small), so a window wider than the stream route runs as stream-route slices in order.  A
 // token's bits do not depend on its window (see the header), so this is the same result.
-void launch_stream_slices(const Read& r0, Mode mode, Scratch s, cudaStream_t stream) {
+[[maybe_unused]] void launch_stream_slices(const Read& r0, Mode mode, Scratch s, cudaStream_t stream) {
     constexpr int H = G::kWidth, W = 4 * H;
     const int m = r0.in.columns;
     for (int t0 = 0; t0 < m; t0 += kStreamColumns) {
@@ -325,11 +362,7 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     if (a.T <= kStreamColumns)
         launch_stream(r, mode, s, stream);
     else
-#ifdef BASALT_VOLTA
-        launch_stream_slices(r, mode, s, stream);
-#else
         launch_encoded(r, mode, s, stream, true);
-#endif
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
@@ -346,11 +379,7 @@ bool read_on(const HcFusedArgs& a, Route route, void* stream_) {
     if (route == Route::Stream)
         launch_stream(r, mode, s, stream);
     else
-#ifdef BASALT_VOLTA
-        launch_stream_slices(r, mode, s, stream);
-#else
         launch_encoded(r, mode, s, stream, route == Route::Encoded);
-#endif
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
 }
