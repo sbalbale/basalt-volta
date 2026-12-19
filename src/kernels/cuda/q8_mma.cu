@@ -501,6 +501,124 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
     }
 }
 
+#ifdef BASALT_VOLTA
+// ---- basalt-volta: q8_sliced_kernel for up to 8 tokens without the tensor-core shapes (sm_70 has no bf16 mma.sync;
+// the shuffle emulation of mma/ldmatrix/cp.async ran ~10x the weights' read time). Plain FP32 SIMT, same arithmetic:
+// each 32-value block's products code x activation are exact in FP32 and summed in FP32 (here in order), the block's
+// sum goes into the row's accumulator as fmaf(sum, the block's FP16 scale, acc) as above, and the accumulators of a
+// row's blocks are summed in FP32 (a butterfly over the lanes and the two K halves in order). A CTA keeps the 16-row
+// tiles of q8_sliced_kernel: R rows a warp (4: warp w rows 4 (w % 4) .. +3 and K half w / 4; 2: rows 2w, 2w + 1 and all
+// of K), lane l its part's blocks l, l + 32, ...
+namespace volta_q8 {
+constexpr int kWarps = 8, kRows = 16;
+
+// int8 code (byte `byte` of w, already xor 0x80: u = q + 128) as the float q, exactly
+__device__ __forceinline__ float code_f32(uint32_t u, int byte) {
+    return __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7440u | (unsigned) byte)) - 8388736.0f;
+}
+
+// Butterfly sum of V per-lane values over the warp: halve while the live count is even (the lane's bit at offset O
+// picks the upper or lower half), then a plain xor sum over the remaining offsets. On return v[0..L-1] hold the warp's
+// sums of values index..index+L-1.
+template <int V, int L, int O>
+__device__ __forceinline__ void butterfly(float (&v)[V], int lane, int& index) {
+    if constexpr (O >= 1 && L % 2 == 0) {
+        const bool up = (lane & O) != 0;
+#pragma unroll
+        for (int i = 0; i < L / 2; ++i) {
+            const float send = up ? v[i] : v[i + L / 2];
+            const float keep = up ? v[i + L / 2] : v[i];
+            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, O);
+        }
+        if (up) index += L / 2;
+        butterfly<V, L / 2, O / 2>(v, lane, index);
+    } else if constexpr (O >= 1) {
+#pragma unroll
+        for (int o = O; o >= 1; o >>= 1)
+#pragma unroll
+            for (int i = 0; i < L; ++i) v[i] += __shfl_xor_sync(0xffffffffu, v[i], o);
+    }
+}
+template <int NC, int R>
+__global__ __launch_bounds__(kWarps * 32) void q8_sliced_volta(const __nv_bfloat16* __restrict__ x, const Segs segs, int k, int n) {
+    constexpr int V = R * NC, kGroups = kRows / R, kParts = kWarps / kGroups;
+    static_assert(kGroups * R == kRows && kParts * kGroups == kWarps && (kParts == 1 || kParts == 2));
+    static_assert(V == 16 || V == 32, "the butterfly ends with one value a lane");
+    int seg = 0;
+    while (seg + 1 < segs.n && (int) blockIdx.x >= segs.tile0[seg + 1]) ++seg;
+    const uint8_t* __restrict__ codes = segs.s[seg].codes;
+    const uint8_t* __restrict__ scales = segs.s[seg].scales;
+    float* __restrict__ y = segs.s[seg].y;
+    const int64_t ld_y = segs.s[seg].ld_y;
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int row0 = ((int) blockIdx.x - segs.tile0[seg]) * kRows + (warp % kGroups) * R, half = warp / kGroups;
+    const int half_blocks = k / 32 / kParts;   // k % 1024 == 0
+    __shared__ float upper[kRows][NC];
+    float acc[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) acc[i] = 0.0f;
+    const uint8_t* crow = codes + (int64_t) row0 * k;
+    const uint8_t* srow = scales + (int64_t) row0 * (k / 16);
+    pdl_wait();
+#pragma unroll 1
+    for (int b = half * half_blocks + lane; b < (half + 1) * half_blocks; b += 32) {
+        uint4 w[R][2];
+        float scale[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            w[r][0] = __ldg(reinterpret_cast<const uint4*>(crow + (int64_t) r * k + b * 32));
+            w[r][1] = __ldg(reinterpret_cast<const uint4*>(crow + (int64_t) r * k + b * 32 + 16));
+            scale[r] = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(srow + (int64_t) r * (k / 16) + b * 2))));
+        }
+        float g[V];
+#pragma unroll
+        for (int i = 0; i < V; ++i) g[i] = 0.0f;
+#pragma unroll
+        for (int chunk = 0; chunk < 4; ++chunk) {   // 8 values a chunk
+            float a[8][NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                uint4 raw = make_uint4(0, 0, 0, 0);
+                if (c < n) raw = __ldg(reinterpret_cast<const uint4*>(x + (int64_t) c * k + b * 32 + chunk * 8));
+                const uint32_t h[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    a[2 * j][c] = __uint_as_float(h[j] << 16);
+                    a[2 * j + 1][c] = __uint_as_float(h[j] & 0xffff0000u);
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint4& v = w[r][chunk >> 1];
+                const uint32_t u0 = ((chunk & 1) ? v.z : v.x) ^ 0x80808080u, u1 = ((chunk & 1) ? v.w : v.y) ^ 0x80808080u;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float q = code_f32(j < 4 ? u0 : u1, j & 3);
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) g[r * NC + c] = fmaf(q, a[j][c], g[r * NC + c]);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+#pragma unroll
+            for (int c = 0; c < NC; ++c) acc[r * NC + c] = fmaf(g[r * NC + c], scale[r], acc[r * NC + c]);
+    }
+    int index = 0;
+    butterfly<V, V, 16>(acc, lane, index);   // V = 16: lanes 2i, 2i+1 hold value i; V = 32: lane i
+    const int r = index / NC, c = index - r * NC;
+    const bool writer = V == 32 || (lane & 1) == 0;
+    if constexpr (kParts == 2) {
+        if (half == 1 && writer) upper[(warp % kGroups) * R + r][c] = acc[0];
+        __syncthreads();
+        if (half == 0 && writer && c < n) y[(int64_t) c * ld_y + row0 + r] = acc[0] + upper[(warp % kGroups) * R + r][c];
+    } else {
+        if (writer && c < n) y[(int64_t) c * ld_y + row0 + r] = acc[0];
+    }
+}
+}  // namespace volta_q8
+#endif
+
 template <int Cap, int KW, int MinBlocks, bool SharedScales>
 void launch_sliced(const Args& a) {
     using S = Sliced<Cap, KW, MinBlocks, SharedScales>;
@@ -512,6 +630,14 @@ void launch_sliced(const Args& a) {
         tiles += a.segs[i].rows / S::kRows;
     }
     sg.n = a.nseg;
+#ifdef BASALT_VOLTA
+    if constexpr (Cap == 8) {   // basalt-volta: the SIMT form (the same 16-row tiles), 4 or 8 columns a thread
+        if (a.n <= 4) return launch_pdl(volta_q8::q8_sliced_volta<4, 4>, dim3((unsigned) tiles), dim3(volta_q8::kWarps * 32), 0, a.s,
+                                        reinterpret_cast<const __nv_bfloat16*>(a.x), sg, a.k, a.n);
+        return launch_pdl(volta_q8::q8_sliced_volta<8, 4>, dim3((unsigned) tiles), dim3(volta_q8::kWarps * 32), 0, a.s,
+                          reinterpret_cast<const __nv_bfloat16*>(a.x), sg, a.k, a.n);
+    }
+#endif
     constexpr int smem = (int) sizeof(SlicedStorage<S>);
     static bool attr = false;
     if (!attr) {

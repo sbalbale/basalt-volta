@@ -562,9 +562,192 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const
     }
 }
 
+#ifdef BASALT_VOLTA
+// ---- basalt-volta: topk_sliced_kernel without the tensor-core shapes (sm_70 has no bf16 mma.sync; volta_compat.cuh's
+// shuffle emulation and its emulated ldmatrix/cp.async cost ~1.5x the head's read). Plain FP32 SIMT, same arithmetic:
+// every product code x activation is exact in FP32 (an int8 code times a BF16 value), the row's sum is FP32, then
+// times the row's FP32 scale, then the same order keys and the same per-producer top-16 as above. Only the order of the
+// FP32 sum changes: warp w takes K 256w..256w+255, lane l values 8l..8l+7 of it (one quarter of an i8p block, read
+// straight from the planes: 12 bytes a row), its eight products a column in order, then a butterfly over the lanes and
+// the eight warps' partials in order. The window's activations live in registers (8 values x NC columns a thread).
+namespace volta_sliced {
+constexpr int kWarps = 8, kRows = 32;   // a producer's 128 rows in 4 tiles of 32
+static_assert(kHidden == kWarps * 256, "a warp 256 values of a row");
+
+// code u = q + 128 (one byte of u) as the float q, exactly: 2^23 + u - (2^23 + 128)
+__device__ __forceinline__ float code_f32(uint32_t u, int byte) {
+    return __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7440u | (unsigned) byte)) - 8388736.0f;
+}
+
+// Butterfly sum of V per-lane values over the warp: halve while the live count is even (the lane's bit at offset O
+// picks the upper or lower half), then a plain xor sum over the remaining offsets. On return v[0..L-1] hold the warp's
+// sums of values index..index+L-1.
+template <int V, int L, int O>
+__device__ __forceinline__ void butterfly(float (&v)[V], int lane, int& index) {
+    if constexpr (O >= 1 && L % 2 == 0) {
+        const bool up = (lane & O) != 0;
+#pragma unroll
+        for (int i = 0; i < L / 2; ++i) {
+            const float send = up ? v[i] : v[i + L / 2];
+            const float keep = up ? v[i + L / 2] : v[i];
+            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, O);
+        }
+        if (up) index += L / 2;
+        butterfly<V, L / 2, O / 2>(v, lane, index);
+    } else if constexpr (O >= 1) {
+#pragma unroll
+        for (int o = O; o >= 1; o >>= 1)
+#pragma unroll
+            for (int i = 0; i < L; ++i) v[i] += __shfl_xor_sync(0xffffffffu, v[i], o);
+    }
+}
+template <int L, int O>
+struct ButterflyEnd {   // live values and the lane bits still summed over at the end
+    static constexpr int kLive = (O >= 1 && L % 2 == 0) ? ButterflyEnd<L / 2, O / 2>::kLive : L;
+    static constexpr int kMask = (O >= 1 && L % 2 == 0) ? ButterflyEnd<L / 2, O / 2>::kMask : 2 * O - 1;
+};
+template <int L>
+struct ButterflyEnd<L, 0> {
+    static constexpr int kLive = L, kMask = 0;
+};
+
+// NC: the columns a thread carries (columns <= NC <= Capacity); R: rows a step; MinBlocks: blocks an SM
+template <int Capacity, int NC, int R, int MinBlocks>
+__global__ __launch_bounds__(kWarps * 32, MinBlocks) void topk_sliced_volta(const __nv_bfloat16* __restrict__ hidden, Map map,
+                                                                    const uint8_t* __restrict__ weight_codes,
+                                                                    const float* __restrict__ row_scales,
+                                                                    const int32_t* __restrict__ row_ids, int valid_rows,
+                                                                    uint64_t* __restrict__ partial_keys, int producer_groups,
+                                                                    int columns) {
+    constexpr int kTiles = kSlicedRows / kRows, kSteps = kRows / R, kM = kRows / 16, V = R * NC;
+    using End = ButterflyEnd<V, 16>;
+    static_assert(NC <= Capacity && kRows % R == 0 && kRows * NC <= kWarps * 32 * 4);
+    struct TopK {
+        uint64_t top_keys[Capacity][kTop];
+        typename PairSort::TempStorage sort[kWarps];
+    };
+    __shared__ float partial[kWarps][kRows][NC];
+    __shared__ float scores[kRows * Capacity];
+    __shared__ TopK topk;
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int b = warp * 8 + (lane >> 2), p = lane & 3, s = 4 * (p & 1);
+    const int nib_off = i8p::nib_at(b) + 4 * p, top_off = i8p::top_at(b) + 4 * (p >> 1), low_off = i8p::low_at(b) + 4 * (p >> 1);
+    for (int i = tid; i < Capacity * kTop; i += kWarps * 32) topk.top_keys[i / kTop][i % kTop] = 0;
+    const int producer_row0 = (int) blockIdx.x * kSlicedRows;
+    // the head's words (constant: loaded before the wait, as the staged codes are above)
+    const auto load = [&](int step, uint32_t (&w)[R][3]) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int head = max(head_row(row_ids, producer_row0 + step * R + r), 0);
+            const uint8_t* row = weight_codes + (int64_t) head * kHidden;
+            w[r][0] = __ldg(reinterpret_cast<const uint32_t*>(row + nib_off));
+            w[r][1] = __ldg(reinterpret_cast<const uint32_t*>(row + top_off));
+            w[r][2] = __ldg(reinterpret_cast<const uint32_t*>(row + low_off));
+        }
+    };
+    uint32_t next[R][3];
+    load(0, next);
+    pdl_wait();
+    float act[8][NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        uint4 raw = make_uint4(0, 0, 0, 0);
+        if (c < columns) raw = *reinterpret_cast<const uint4*>(hidden + (int64_t) map.row(c) * kHidden + warp * 256 + lane * 8);
+        const uint32_t h[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            act[2 * j][c] = __uint_as_float(h[j] << 16);
+            act[2 * j + 1][c] = __uint_as_float(h[j] & 0xffff0000u);
+        }
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (int step = 0; step < kTiles * kSteps; ++step) {
+        uint32_t w[R][3];
+#pragma unroll
+        for (int r = 0; r < R; ++r) w[r][0] = next[r][0], w[r][1] = next[r][1], w[r][2] = next[r][2];
+        if (step + 1 < kTiles * kSteps) load(step + 1, next);
+        float acc[V];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            // i8p/q80p: the quarter's two words of u = q + 128, values 8p..8p+3 and 8p+4..8p+7, a byte each
+            const uint32_t nib = w[r][0], top = w[r][1] >> s, low = w[r][2] >> s;
+            const uint32_t u0 = ((nib << 2) & 0x3C3C3C3Cu) | ((top << 6) & 0xC0C0C0C0u) | (low & 0x03030303u);
+            const uint32_t u1 = ((nib >> 2) & 0x3C3C3C3Cu) | ((top << 4) & 0xC0C0C0C0u) | ((low >> 2) & 0x03030303u);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) acc[r * NC + c] = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float q = code_f32(j < 4 ? u0 : u1, j & 3);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) acc[r * NC + c] = fmaf(q, act[j][c], acc[r * NC + c]);
+            }
+        }
+        int index = 0;
+        butterfly<V, V, 16>(acc, lane, index);
+        const int tile_step = step % kSteps;
+        if ((lane & End::kMask) == 0) {
+#pragma unroll
+            for (int i = 0; i < End::kLive; ++i) {
+                const int at = index + i, r = at / NC, c = at - r * NC;
+                partial[warp][tile_step * R + r][c] = acc[i];
+            }
+        }
+        if (tile_step != kSteps - 1) continue;
+        // the tile's 32 rows: the eight warps' partials in order, times the row's scale (as above: the sum, then the scale)
+        const int row_begin = producer_row0 + (step / kSteps) * kRows;
+        __syncthreads();
+        for (int i = tid; i < kRows * NC; i += kWarps * 32) {
+            const int r = i / NC, c = i - r * NC;
+            float sum = partial[0][r][c];
+#pragma unroll
+            for (int ww = 1; ww < kWarps; ++ww) sum += partial[ww][r][c];
+            const int head = head_row(row_ids, row_begin + r);
+            scores[r * Capacity + c] = sum * (head >= 0 ? row_scales[head] : 0.0f);
+        }
+        __syncthreads();
+        for (int column = warp; column < columns; column += kWarps) {   // as topk_sliced_kernel, 16 rows a round
+#pragma unroll
+            for (int m = 0; m < kM; ++m) {
+                uint64_t key[1] = {0};
+                if (lane < kTop) {
+                    const int row = row_begin + 16 * m + lane;
+                    const int head = row < valid_rows ? head_row(row_ids, row) : -1;
+                    if (head >= 0) key[0] = order_key(scores[(16 * m + lane) * Capacity + column], head);
+                } else {
+                    key[0] = topk.top_keys[column][lane - kTop];
+                }
+                __syncwarp();
+                PairSort(topk.sort[warp]).Sort(key, Greater{});
+                if (lane < kTop) topk.top_keys[column][lane] = key[0];
+                __syncwarp();
+            }
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < columns * kTop; i += kWarps * 32) {
+        const int column = i / kTop, rank = i - column * kTop;
+        partial_keys[((int64_t) column * producer_groups + blockIdx.x) * kTop + rank] = topk.top_keys[column][rank];
+    }
+}
+}  // namespace volta_sliced
+#endif
+
 template <int Capacity>
 void launch_sliced(const uint16_t* x, Map map, int columns, const uint8_t* codes, const float* scales, const int32_t* ids,
                    int rows, uint64_t* partial, int producers, cudaStream_t s) {
+#ifdef BASALT_VOLTA
+    if constexpr (Capacity == 8) {   // basalt-volta: the SIMT form, the columns a thread carries rounded up
+        const auto go = [&](auto kernel) {
+            launch_pdl(kernel, dim3((unsigned) producers), dim3(volta_sliced::kWarps * 32), 0, s,
+                       reinterpret_cast<const __nv_bfloat16*>(x), map, codes, scales, ids, rows, partial, producers, columns);
+        };
+        if (columns <= 2) return go(volta_sliced::topk_sliced_volta<8, 2, 4, 3>);
+        if (columns <= 4) return go(volta_sliced::topk_sliced_volta<8, 4, 2, 3>);
+        if (columns <= 6) return go(volta_sliced::topk_sliced_volta<8, 6, 2, 3>);
+        return go(volta_sliced::topk_sliced_volta<8, 8, 2, 3>);
+    }
+#endif
     launch_pdl(topk_sliced_kernel<Capacity>, dim3((unsigned) producers), dim3(kSlicedWarps * 32), 0, s,
                reinterpret_cast<const __nv_bfloat16*>(x), map, codes, scales, ids, rows,
                partial, producers, columns);
