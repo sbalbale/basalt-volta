@@ -763,7 +763,273 @@ __global__ void __launch_bounds__(VNT) volta_gemm_kernel(const __grid_constant__
     }
 }
 
-void volta_gemm(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t st) {
+
+// basalt-volta: the same product on Volta's tensor cores (mma.sync m8n8k4, FP16 x FP16 -> FP32), still exact. The int8
+// codes are widened to FP16 on their way to shared memory (integers -128..127, exact); a product is at most 2^14 in
+// magnitude, so an FP32 run of at most 1024 of them (fold stages) is an integer of magnitude <= 2^24 at every partial sum,
+// which FP32 holds exactly whatever the adder's rounding; each run is then folded into int32 sums. The int32 sums are the
+// dp4a kernel's, and the epilogue is its arithmetic, so the stored bits are too. A CTA: 128 rows x BT tokens, warps of 64
+// rows x 32 tokens, K in BK-value stages through two shared buffers, two stages' loads in registers ahead of the mma.
+template <int BT_, int BK_, int MINB_>
+struct HCfg {
+    static constexpr int BR = 128, BT = BT_, BK = BK_, MINB = MINB_;
+    static constexpr int NT = (BR / 64) * (BT / 32) * 32;
+    static constexpr int LD = 2 * BK + 16;              // FP16 rows padded 16 bytes: a load phase's 8 rows on distinct banks
+    static constexpr int STAGE = (BR + BT) * LD;         // a stage: the weights' rows, then the tokens'
+    static constexpr int FOLD = 1024 / BK;               // stages a FP32 run: 1024 products of at most 2^14
+    static constexpr int OLD = BR + 4;                   // the epilogue's int32 tile [token][row]
+    static constexpr int SMEM = 2 * STAGE > BT * OLD * 4 ? 2 * STAGE : BT * OLD * 4;
+    static constexpr int WU = BR * BK / 16 / NT, AU = BT * BK / 16 / NT;   // a thread's 16-byte loads a stage
+    static_assert(FOLD * BK * 128 * 128 <= (1 << 24), "an FP32 run stays exact");
+    static_assert(BR * BK / 32 == NT && WU >= 1 && AU >= 1 && WU <= 2 && AU <= 2, "one bit-plane block a thread");
+    static_assert(SMEM <= 96 * 1024 && BK % 32 == 0 && 128 % BK == 0, "");
+};
+using HC = HCfg<128, 64, 1>;   // 8 warps, one CTA an SM (248 registers: the FP32 runs and the int32 sums)
+
+// four int8 codes as two FP16 pairs (values 0-1, 2-3): 0x64xx is 1024 + xx, xx the code + 128
+__device__ __forceinline__ void i8x4_f16(unsigned w, unsigned& lo, unsigned& hi) {
+    const unsigned u = w ^ 0x80808080u;
+    lo = __byte_perm(u, 0x64646464u, 0x5140);
+    hi = __byte_perm(u, 0x64646464u, 0x5342);
+    asm("sub.f16x2 %0, %0, %1;" : "+r"(lo) : "r"(0x64806480u));
+    asm("sub.f16x2 %0, %0, %1;" : "+r"(hi) : "r"(0x64806480u));
+}
+// 16 codes as FP16 at d (32 bytes)
+__device__ __forceinline__ void st16(unsigned char* d, uint4 v) {
+    uint4 lo, hi;
+    i8x4_f16(v.x, lo.x, lo.y);
+    i8x4_f16(v.y, lo.z, lo.w);
+    i8x4_f16(v.z, hi.x, hi.y);
+    i8x4_f16(v.w, hi.z, hi.w);
+    reinterpret_cast<uint4*>(d)[0] = lo;
+    reinterpret_cast<uint4*>(d)[1] = hi;
+}
+__device__ __forceinline__ void mma884(float (&c)[8], unsigned a0, unsigned a1, unsigned b0, unsigned b1) {
+    asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
+        "{%0,%1,%2,%3,%4,%5,%6,%7};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+}
+
+template <class C>
+__global__ void __launch_bounds__(C::NT, C::MINB) volta_hmma_kernel(const __grid_constant__ Args p, const void* __restrict__ act,
+                                                                    int64_t K) {
+    constexpr int BR = C::BR, BT = C::BT, BK = C::BK, NT = C::NT, LD = C::LD;
+    extern __shared__ __align__(16) unsigned char hsm[];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    // the raster: p.group token tiles a group, its row tiles in turn, a group's tiles fastest (the CTAs in flight share
+    // their weight and token rows in L2)
+    const int id = blockIdx.x, span = p.group * p.tiles, gr = id / span, in = id - gr * span;
+    const int gn = min(p.group, p.tok_tiles - gr * p.group);
+    int tile = in / gn, si = 0;
+    while (si + 1 < p.nseg && tile >= p.seg[si].rows / BR) { tile -= p.seg[si].rows / BR; ++si; }
+    const Seg sg = p.seg[si];
+    const int row0 = tile * BR, tok0 = (gr * p.group + in % gn) * BT;
+    const int8_t* W = reinterpret_cast<const int8_t*>(p.tm[1 + si].w[0]);
+    const int8_t* A = static_cast<const int8_t*>(act);
+    const int nk = (int) (K / BK);
+    // the fragments: quad pair qp's 8 x 8 product takes rows {0-3, 8-11} (+4 for odd qp) of a warp's 16 and tokens
+    // {0-3, 8-11} (+4 for qp 2, 3); a lane loads 8 consecutive values of its row and of its token (two k4 steps)
+    const int qp = (lane >> 2) & 3, hf = lane >> 4, li = lane & 3;
+    const int wr = warp & 1, wt = warp >> 1;
+    const int fa = (wr * 64 + hf * 8 + (qp & 1) * 4 + li) * LD;
+    const int fb = (BR + wt * 32 + hf * 8 + (qp >> 1) * 4 + li) * LD;
+
+    float accf[4][2][8];
+    int acc[4][2][8];
+#pragma unroll
+    for (int g = 0; g < 4; ++g)
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+            for (int x = 0; x < 8; ++x) { accf[g][h][x] = 0.0f; acc[g][h][x] = 0; }
+
+    // a stage's loads: plain codes, 16 bytes of a row a load (BK / 16 threads a row); bit planes, one 32-value block (its
+    // nibbles, top and low bits) of a weight row a thread, decoded on the way to shared memory
+    constexpr int RQ = BK / 16;   // 16-byte pieces a row
+    struct Ld {
+        uint4 w[C::WU], a[C::AU];
+        uint2 t, l;
+    };
+    const auto load = [&](Ld& L, int kt) {
+        const int64_t k0 = (int64_t) kt * BK;
+#pragma unroll
+        for (int h = 0; h < C::AU; ++h) {
+            const int it = tid + h * NT, r = it / RQ, c = (it % RQ) * 16;
+            const int tk = tok0 + r;
+            L.a[h] = tk < p.ntok ? __ldg(reinterpret_cast<const uint4*>(A + (int64_t) tk * K + k0 + c)) : make_uint4(0, 0, 0, 0);
+        }
+        if (sg.planes) {
+            const int r = tid / (BK / 32), b = (int) ((k0 & 127) >> 5) + tid % (BK / 32);
+            const int8_t* base = W + (int64_t) (row0 + r) * K + (k0 & ~(int64_t) 127);
+            L.w[0] = __ldg(reinterpret_cast<const uint4*>(base + 16 * b));
+            L.t = __ldg(reinterpret_cast<const uint2*>(base + 64 + 8 * b));
+            L.l = __ldg(reinterpret_cast<const uint2*>(base + 96 + 8 * b));
+        } else {
+#pragma unroll
+            for (int h = 0; h < C::WU; ++h) {
+                const int it = tid + h * NT, r = it / RQ, c = (it % RQ) * 16;
+                L.w[h] = __ldg(reinterpret_cast<const uint4*>(W + (int64_t) (row0 + r) * K + k0 + c));
+            }
+        }
+    };
+    const auto store = [&](const Ld& L, unsigned char* sb) {
+#pragma unroll
+        for (int h = 0; h < C::AU; ++h) {
+            const int it = tid + h * NT, r = it / RQ, c = (it % RQ) * 16;
+            st16(sb + (BR + r) * LD + 2 * c, L.a[h]);
+        }
+        if (sg.planes) {
+            basalt::kernels::i8p::Block b;
+            b.nib = L.w[0];
+            b.top = L.t;
+            b.low = L.l;
+            uint32_t q[8];
+            basalt::kernels::i8p::codes(b, q);
+            unsigned char* d = sb + (tid / (BK / 32)) * LD + 64 * (tid % (BK / 32));
+            st16(d, make_uint4(q[0], q[1], q[2], q[3]));
+            st16(d + 32, make_uint4(q[4], q[5], q[6], q[7]));
+        } else {
+#pragma unroll
+            for (int h = 0; h < C::WU; ++h) {
+                const int it = tid + h * NT, r = it / RQ, c = (it % RQ) * 16;
+                st16(sb + r * LD + 2 * c, L.w[h]);
+            }
+        }
+    };
+    // stage kt from shared memory; `next` holds stage kt + 1's loads, `spare` takes stage kt + 2's
+    const auto stage = [&](int kt, const Ld& next, Ld& spare) {
+        if (kt + 2 < nk) load(spare, kt + 2);
+        const unsigned char* sb = hsm + (kt & 1) * C::STAGE;
+#pragma unroll
+        for (int kk = 0; kk < BK / 8; ++kk) {   // 8 values (two k4 steps) a fragment load
+            uint4 a[4], b[2];
+#pragma unroll
+            for (int g = 0; g < 4; ++g) a[g] = *reinterpret_cast<const uint4*>(sb + fa + g * 16 * LD + 16 * kk);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) b[h] = *reinterpret_cast<const uint4*>(sb + fb + h * 16 * LD + 16 * kk);
+#pragma unroll
+            for (int g = 0; g < 4; ++g)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) mma884(accf[g][h], a[g].x, a[g].y, b[h].x, b[h].y);
+#pragma unroll
+            for (int g = 0; g < 4; ++g)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) mma884(accf[g][h], a[g].z, a[g].w, b[h].z, b[h].w);
+        }
+        if ((kt + 1) % C::FOLD == 0 || kt + 1 == nk) {
+#pragma unroll
+            for (int g = 0; g < 4; ++g)
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+#pragma unroll
+                    for (int x = 0; x < 8; ++x) {
+                        acc[g][h][x] += __float2int_rn(accf[g][h][x]);
+                        accf[g][h][x] = 0.0f;
+                    }
+        }
+        if (kt + 1 < nk) store(next, hsm + ((kt + 1) & 1) * C::STAGE);
+        __syncthreads();
+    };
+
+    Ld L0, L1;
+    load(L0, 0);
+    if (nk > 1) load(L1, 1);
+    store(L0, hsm);
+    __syncthreads();
+    for (int kt = 0; kt < nk; kt += 2) {
+        stage(kt, L1, L0);
+        if (kt + 1 < nk) stage(kt + 1, L0, L1);
+    }
+    // the int32 sums through shared memory [token][row], then the dp4a kernel's epilogue two rows a thread, a warp's 64
+    // consecutive rows of a token
+    int* t32 = reinterpret_cast<int*>(hsm);
+#pragma unroll
+    for (int g = 0; g < 4; ++g)
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+            for (int x = 0; x < 8; ++x) {
+                const int r = wr * 64 + g * 16 + hf * 8 + (qp & 1) * 4 + (lane & 1) + (x & 2);
+                const int t = wt * 32 + h * 16 + ((x >> 2) & 1) * 8 + (qp >> 1) * 4 + (lane & 2) + (x & 1);
+                t32[t * C::OLD + r] = acc[g][h][x];
+            }
+    __syncthreads();
+    const int rp = (tid & 63) * 2, r = row0 + rp;
+    const float s0 = sg.scale[r], s1 = sg.scale[r + 1];
+#pragma unroll 4
+    for (int t = tid >> 6; t < BT; t += NT / 64) {
+        const int tk = tok0 + t;
+        if (tk >= p.ntok) break;
+        const int2 v = *reinterpret_cast<const int2*>(t32 + t * C::OLD + rp);
+        const float s_a = p.a_scale[tk];
+        const float2 o = make_float2(i8_value(v.x, s_a, s0), i8_value(v.y, s_a, s1));
+        i8_store2(sg.dst, sg.ld, tk, r, o, p.epi);
+    }
+}
+
+// the products both kernels take: the segments' arguments (dp4a: VBR-row tiles)
+Args volta_args(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, int& tiles,
+                int br) {
+    Args p{};
+    tiles = 0;
+    for (int i = 0; i < nseg; ++i) {
+        const Segment& s = seg[i];
+        p.tm[1 + i].w[0] = (unsigned long long) (uintptr_t) s.w;
+        p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows,
+                    tiles, 0, 0, s.planes ? 1 : 0};
+        tiles += (int) (s.rows / br);
+    }
+    p.a_scale = plane_scales(const_cast<void*>(act), tokens, w_cols);
+    p.nseg = nseg;
+    p.ntok = (int) tokens;
+    p.epi = (int) epi;
+    return p;
+}
+constexpr int kHmmaGroup = 8;   // the raster's token tiles a group (BASALT_I8_HGROUP)
+void volta_hmma(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t st) {
+    static std::atomic<bool> raised[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) { basalt::log::error("basalt", "i8 gemm: device %d out of range", dev); std::exit(1); }
+    if (!raised[dev].load(std::memory_order_acquire)) {
+        if (cudaFuncSetAttribute(volta_hmma_kernel<HC>, cudaFuncAttributeMaxDynamicSharedMemorySize, HC::SMEM) != cudaSuccess) {
+            basalt::log::error("basalt", "i8 gemm: shared-memory opt-in failed");
+            std::exit(1);
+        }
+        raised[dev].store(true, std::memory_order_release);
+    }
+    int tiles = 0;
+    Args p = volta_args(seg, nseg, w_cols, act, tokens, epi, tiles, HC::BR);
+    p.tiles = tiles;
+    p.tok_tiles = (int) ((tokens + HC::BT - 1) / HC::BT);
+    static const int group = [] {
+        const char* e = std::getenv("BASALT_I8_HGROUP");
+        return e != nullptr && std::atoi(e) > 0 ? std::atoi(e) : kHmmaGroup;
+    }();
+    p.group = std::min(group, p.tok_tiles);
+    volta_hmma_kernel<HC><<<(unsigned) (tiles * p.tok_tiles), HC::NT, HC::SMEM, st>>>(p, act, w_cols);
+    ck("volta hmma");
+}
+// the tensor-core kernel's products: K in whole stages (a bit-plane weight's in whole 128-value chunks), enough tokens
+// for its 128-token tiles, and tiles for at least 0.6 of the SMs (fewer: the dp4a kernel's 4x as many CTAs are faster
+// on the V100); BASALT_I8_DP4A=1 keeps every product on the dp4a kernel
+constexpr int64_t kHmmaMinT = 96;
+bool volta_hmma_takes(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens) {
+    static const bool off = [] {
+        const char* e = std::getenv("BASALT_I8_DP4A");
+        return e != nullptr && *e != '\0' && *e != '0';
+    }();
+    if (off || tokens < kHmmaMinT || w_cols % HC::BK != 0) return false;
+    int64_t tiles = 0;
+    for (int i = 0; i < nseg; ++i) {
+        if (seg[i].rows % HC::BR != 0 || (seg[i].planes && w_cols % BK != 0)) return false;
+        tiles += seg[i].rows / HC::BR;
+    }
+    return 5 * tiles * ((tokens + HC::BT - 1) / HC::BT) >= 3 * (int64_t) sm_count();
+}
+
+void volta_dp4a(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t st) {
     Args p{};
     int tiles = 0;
     for (int i = 0; i < nseg; ++i) {
@@ -780,6 +1046,10 @@ void volta_gemm(const Segment* seg, int nseg, int64_t w_cols, const void* act, i
     const dim3 grid((unsigned) tiles, (unsigned) ((tokens + VBT - 1) / VBT));
     volta_gemm_kernel<<<grid, VNT, 0, st>>>(p, act, w_cols, 0);
     ck("volta gemm");
+}
+void volta_gemm(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t st) {
+    if (volta_hmma_takes(seg, nseg, w_cols, tokens)) return volta_hmma(seg, nseg, w_cols, act, tokens, epi, st);
+    volta_dp4a(seg, nseg, w_cols, act, tokens, epi, st);
 }
 #endif
 
