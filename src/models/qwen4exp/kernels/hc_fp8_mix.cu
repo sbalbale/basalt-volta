@@ -42,6 +42,9 @@
 #include "hc_fp8_mix_encoded.cuh"
 #include "hc_fp8_mix_up.cuh"
 #include "hc_fp8_mix_stream.cuh"
+#ifdef BASALT_VOLTA
+#include "hc_fp8_mix_volta.cuh"   // basalt-volta
+#endif
 
 namespace basalt::kernels {
 namespace {
@@ -317,6 +320,37 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bo
 }
 #endif
 
+#ifdef BASALT_VOLTA
+// basalt-volta: every window width on hc_fp8_mix_volta.cuh's three kernels (the combine, the down product with its
+// finish, the up product with its epilogue): the same per-token arithmetic at every width, tokens kMaxTile a pass
+void launch_volta(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
+    const int m = r.in.columns;
+    with_mode(mode, [&]<Mode M>() {
+        if (r.inject != nullptr)
+            hcv::combine<M, true><<<m * G::kStreams, 256, 0, stream>>>(r.in, r.inject, s.codes, s.controls, s.normalized);
+        else
+            hcv::combine<M, false><<<m * G::kStreams, 256, 0, stream>>>(r.in, r.inject, s.codes, s.controls, s.normalized);
+    });
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+    float* values = s.partials;   // [m][R] the SiLU outputs
+    const auto run = [&]<int Tile>() {
+        const unsigned passes = (unsigned) std::min(div_up(m, Tile), hcv::kMaxPasses);
+        hcv::down<Tile, hcv::kDownRows><<<dim3(G::kRank / hcv::kDownRows, passes), 512, 0, stream>>>(
+            s.codes, s.controls, r.down.codes, reinterpret_cast<const Bf*>(r.down.scales), values, r.inject_out, m);
+        FP8_TMA_CUDA_CHECK(cudaGetLastError());
+        hcv::up<Tile, hcv::kUpFeatures><<<dim3(G::kWidth / hcv::kUpFeatures, passes), 256, 0, stream>>>(
+            values, r.up.codes, reinterpret_cast<const Bf*>(r.up.scales), s.normalized, r.mixed, m);
+        FP8_TMA_CUDA_CHECK(cudaGetLastError());
+    };
+    switch (m) {
+    case 1: run.template operator()<1>(); break;
+    case 2: run.template operator()<2>(); break;
+    case 3: run.template operator()<3>(); break;
+    default: run.template operator()<hcv::kMaxTile>();
+    }
+}
+#endif
+
 // The read's copies and inputs (false: w_down or w_up has no copy); an invalid read aborts.
 bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
     {
@@ -359,10 +393,14 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     Mode mode{};
     if (!prepare_read(a, r, mode)) return false;
     const Scratch s = scratch();
+#ifdef BASALT_VOLTA
+    launch_volta(r, mode, s, stream);
+#else
     if (a.T <= kStreamColumns)
         launch_stream(r, mode, s, stream);
     else
         launch_encoded(r, mode, s, stream, true);
+#endif
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
