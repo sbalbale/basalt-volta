@@ -7,6 +7,7 @@
 #include "mmq/quantize.cuh"
 #ifdef BASALT_VOLTA
 #include "mmq/volta_hmma_nvfp4.cuh"
+#include "mmq/volta_hmma_q6k.cuh"
 #endif
 
 #include <cstdio>
@@ -354,6 +355,18 @@ void Context::run(const Product& p, void* stream) {
                                  p.dst, p.w_rows, p.w_cols, p.n, p.total_rows, p.ld_dst,
                                  (int64_t) (p.expert_bytes / ggml_type_size(t)), !pf_scaled, s);
         ck(cudaGetLastError(), "volta_hmma_nvfp4");
+        return;
+    }
+    // basalt-volta: Q6_K experts on the tensor cores (volta_hmma_q6k.cuh), bit for bit the dp4a MMQ; the MMQ keeps
+    // products where it splits a tile's K between blocks (stream-k fixup: Q6_K has NVFP4's I/J configs on Volta) and
+    // small ones.  BASALT_VOLTA_PF_Q6_HMMA=0: always the dp4a MMQ.
+    static const bool pf_q6 = [] { const char* e = std::getenv("BASALT_VOLTA_PF_Q6_HMMA"); return !(e && e[0] == '0'); }();
+    if (pf_q6 && t == GGML_TYPE_Q6_K && volta_hmma_q6k::covers(p.w_rows, p.w_cols, p.n, p.ids != nullptr) &&
+        volta_hmma_q6k::worthwhile(p.w_rows, p.total_rows, p.n) && !volta_hmma_nvfp4::mmq_splits(p.w_rows, p.max_rows, opt, p.n)) {
+        volta_hmma_q6k::launch((const char*) p.w, (const char* const*) p.w_ptrs, (const int*) p.xq, p.ids, p.bounds, p.dst,
+                               p.w_rows, p.w_cols, p.n, p.total_rows, p.ld_dst,
+                               (int64_t) (p.expert_bytes / ggml_type_size(t)), s);
+        ck(cudaGetLastError(), "volta_hmma_q6k");
         return;
     }
 #endif
