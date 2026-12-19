@@ -1,0 +1,55 @@
+== p29-q6-2x model=models/Qwen4-35B-A3B-UD-Q6_K_XL.basalt slots=2 bin=b5af13c22ec8 Sat Dec 19 05:08:50 UTC 2026
+OUT: 'The capital of France is Paris.'
+USAGE: {'prompt_tokens': 35, 'completion_tokens': 8, 'total_tokens': 43, 'prompt_tokens_details': {'cached_tokens': 0}, 'completion_tokens_details': {'reasoning_tokens': 0}} {'cache_n': 0, 'prompt_n': 35, 'prompt_ms': 258.9, 'prompt_per_token_ms': 7.397, 'prompt_per_second': 135.2, 'predicted_n': 8, 'predicted_ms': 84.2, 'predicted_per_token_ms': 10.525, 'predicted_per_second': 95.0, 'read_ms': 258.7, 'read_per_second': 135.3, 'decode_windows': 3, 'decode_window_tokens': 8, 'draft_n': 7, 'draft_n_accepted': 6}
+OUT: '# Fibonacci Number Function\n\nHere are a few approaches to compute the n-th Fibonacci number:\n\n## 1. Iterative Approach (Recommended)\n\n```python\ndef fibonacci(n):\n    """Return the n-th Fibonacci number (0-indexed)."""\n    if n < 0:'
+USAGE: {'prompt_tokens': 35, 'completion_tokens': 60, 'total_tokens': 95, 'prompt_tokens_details': {'cached_tokens': 0}, 'completion_tokens_details': {'reasoning_tokens': 0}} {'cache_n': 0, 'prompt_n': 35, 'prompt_ms': 360.7, 'prompt_per_token_ms': 10.306, 'prompt_per_second': 97.0, 'predicted_n': 60, 'predicted_ms': 875.4, 'predicted_per_token_ms': 14.59, 'predicted_per_second': 68.5, 'read_ms': 360.5, 'read_per_second': 97.1, 'decode_windows': 18, 'decode_window_tokens': 60, 'draft_n': 65, 'draft_n_accepted': 45}
+alive
+[server] warning: fallback: dense_tc projection on native_mmvq (types 4 / 8)
+[server] warning: fallback: dense_tc projection on native_mmvq (types 32 / 8)
+[server] warning: fallback: dense_tc projection on native_mmvq (types 8 / 8)
+[server] warning: fallback: dense_tc projection on native_mmvq (types 16 / 8)
+[server] loaded   38.9GiB 19.8s  cuda0=13.8GiB ram=25.1GiB
+[server] kv       0.2/6.2GiB cuda0 elastic slots=2 ceiling=524288
+[server] slots    slots 2 × up to 262144 ctx, others queue
+[server] weights  loaded, ctx=262144 images=on
+[server] video    on, FFmpeg 7 (libavformat 61.7.103) from /lib/x86_64-linux-gnu/libavformat.so.61
+[server] s1 done  pp=35/0c 0.3s  tg=8 95.0t/s acc=86% dl=2.7  ttft=0.3s  end=stop  hit=83.8%  pcie=0.0%
+[server] live | s2 tg=42/60 64.4t/s | total 64t/s
+[server] s2 done  pp=35/0c 0.4s  tg=60 68.5t/s acc=69% dl=3.3  ttft=0.4s  end=length  hit=66.7%  pcie=0.0%
+[server] placed   ram 25.1GiB 16.8s
+[server] placed   cuda0 13.8GiB 18.9s
+[server] warning: fallback: GDN qkv + z without dense_tc_pair (types 8 / 8)
+[server] loaded   38.9GiB 19.8s  cuda0=13.8GiB ram=25.1GiB
+/opt/strata-main/test/results/basalt-20261219-050926.txt
+decode {"prompt_n": 48, "ttft": 0.3, "pp_tps": 158.5, "gen_n": 512, "tg_tps": 89.5, "wall": 6.0, "srv_pp": 167.4, "srv_tg": 89.5, "draft_acc": [220, 3
+decode {"prompt_n": 48, "ttft": 0.09, "pp_tps": 548.0, "gen_n": 512, "tg_tps": 94.5, "wall": 5.5, "srv_pp": 74.0, "srv_tg": 94.4, "draft_acc": [229, 4
+prefill {"prompt_n": 17382, "ttft": 7.16, "pp_tps": 2429.0, "gen_n": 16, "tg_tps": 51.6, "wall": 7.4, "srv_pp": 2449.0, "srv_tg": 55.8, "draft_acc": [
+multi 2 {"per_stream_tg": [54.8, 59.1], "agg_tps": 104.6, "wall": 9.8}
+## q1_extract
+tg 129.5 wall 4.4 | {"facts": [{"subject": "user", "predicate": "moved from", "object": "Denver", "type": "event", "confidence": 0.95}, {"subject": "user", "predicate": "moved to / currently lives in", "object": "Boise", "type": "event", "c
+## q2_code
+tg 99.0 wall 5.4 | ```python def merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:     """Merge overlapping or touching closed intervals; return sorted result."""     if not intervals:         return []     merged
+## q4_reason
+tg 89.4 wall 2.6 | **Ball:** $0.05 (bat $1.05) **Second-youngest:** Dave **'r' count:** 6
+## q5_tool
+tg 75.8 wall 1.4 | [[{"index": 0, "id": "call_828c9692fc424d3b9718e6f0", "type": "function", "function": {"name": "get_weather", "arguments": ""}}], [{"index": 0, "function": {"arguments": "{"}}], [{"index": 0, "function": {"arguments": "\
+## q9_invoice
+tg 112.4 wall 8.5 | {   "invoice_number": "A-77312",   "line_items": [     { "name": "Copper fittings 3/4in", "qty": 12, "unit": 4.85, "total": 58.20 },     { "name": "PEX tubing 100ft", "qty": 2, "unit": 39.99, "total": 79.98 },     { "nam
+## q6_needle230k
+222206 pp 2516.1 tg 59.3 amber-falcon-4402
+Mem:              54          30          20           2           5          23
+DONE
+== streams
+1 400 84.3
+aggregate 75.8 tok/s wall 5.3
+1 400 65.1
+2 400 64.1
+aggregate 112.2 tok/s wall 7.1
+== gsm8k
+p29-q6-2x gsm8k 99/100 secs 176
+== hit/pcie
+[server] s1 done  pp=86/0c 0.4s  tg=121 167.2t/s acc=83% dl=5.8  ttft=0.5s  end=stop  hit=94.6%  pcie=0.0%
+[server] s2 done  pp=76/0c 0.4s  tg=62 152.9t/s acc=90% dl=4.8  ttft=0.4s  end=stop  hit=94.6%  pcie=0.0%
+[server] s1 done  pp=98/0c 0.5s  tg=122 125.1t/s acc=78% dl=3.9  ttft=0.5s  end=stop  hit=92.9%  pcie=0.0%
+[server] s2 done  pp=140/0c 0.5s  tg=196 127.8t/s acc=79% dl=4.3  ttft=0.5s  end=stop  hit=90.5%  pcie=0.0%
+[server] s1 done  pp=126/0c 0.5s  tg=141 133.0t/s acc=74% dl=4.5  ttft=0.5s  end=stop  hit=92.6%  pcie=0.0%
