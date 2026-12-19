@@ -433,8 +433,16 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (v_.dm_->pcie_mode == 1) {   // basalt-volta: the bus's share of the misses (dm_pcie_pick)
             ra.pcie_src = v_.dm_->pcie_src + l * g.n_expert;
             ra.pcie_par = v_.dm_->m_ppar;
+            if (v_.dm_->pcie_pfn > 0) {   // the experts the previous layer copied ahead, and the counters
+                ra.pcie_pf = v_.dm_->pcie_pf + (l & 1);
+                ra.pcie_ctr = v_.dm_->pcie_ctr;
+            }
         }
         PdlScope pr(false);   // after the router's kernel: a plain launch
+        if (v_.dm_->pcie_pf_sel_open) {   // basalt-volta: the previous layer's prediction is written (long done by now)
+            cudaStreamWaitEvent(cs, v_.dm_->pcie_pf_sel, 0);
+            v_.dm_->pcie_pf_sel_open = false;
+        }
         if (glue_on) {   // the ring's work inside post's gate/up launch, released by the read's counts
             glue_ring = ra;
             glue_ring.mode = 2; glue_ring.kinds = true;

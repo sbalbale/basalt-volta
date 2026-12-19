@@ -43,6 +43,16 @@ struct DecMoe {
     cudaStream_t pcie_s = nullptr;                       ///< the copies' side stream (null: they run after CUDA0's groups)
     cudaEvent_t pcie_fork = nullptr, pcie_join = nullptr;
     int pcie_blocks = 16;                                ///< the side stream's copy blocks
+    // BASALT_VOLTA_PCIE_PREFETCH: the next layer's likely misses copied ahead on the side stream
+    int pcie_pfn = 0;                                    ///< blobs a layer (0: off)
+    int64_t pcie_pf_off = 0;                             ///< the prefetch slots' offset in staging_ (bytes)
+    basalt::kernels::DmPcieFetch* pcie_pf = nullptr;     ///< device [2]: by the predicted layer's parity
+    float* pcie_pfl = nullptr;                           ///< device: the next router's logits on this layer's rows
+    unsigned long long pcie_ctr_last[8] = {};            ///< the counters at the last report
+    cudaStream_t pcie_pf_s = nullptr;                    ///< the copies ahead (off the next layer's side-stream chain)
+    cudaEvent_t pcie_pf_sel = nullptr;                   ///< the prediction is written (the next route waits for it)
+    cudaEvent_t pcie_pf_fork = nullptr, pcie_pf_done = nullptr;
+    bool pcie_pf_sel_open = false, pcie_pf_done_open = false;   ///< recorded this window, not yet waited for
     unsigned long long* route_counts = nullptr;   // [8] what the opt-in routing changes did (route_report); null: none on
     // [rings + 1]: per layer the last adaptive round whose copies into its slots are in, then the round the window's
     // gate/up launches wait for (DmGlueArgs::landed)

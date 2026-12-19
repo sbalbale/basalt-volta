@@ -138,6 +138,29 @@ static bool dm_pcie_init(DecMoe& d, ExpertSource* src, const ModelGeometry& g, i
     p.fix_us = (float) env_num("BASALT_VOLTA_PCIE_FIX_US", overlap ? 20.0 : 80.0);
     p.min_miss = (int) env_num("BASALT_VOLTA_PCIE_MIN_MISS", 0.0);
     p.test = d.pcie_mode == 2;
+    // BASALT_VOLTA_PCIE_PREFETCH=n: up to n of the next layer's predicted misses copied ahead into their own slots (the
+    // staging tail), so the route finds them landed; _PF_MIN: the least predicted rows to copy one (0)
+    const int pfn = (int) std::clamp(env_num("BASALT_VOLTA_PCIE_PREFETCH", 0.0), 0.0, (double) basalt::kernels::kDmPfMax);
+    if (pfn > 0 && d.pcie_mode == 1 && overlap && g.n_expert <= 512 && slots > 2 * basalt::kernels::kDmPfMax) {
+        p.pf = pfn;
+        p.pf_min = (float) env_num("BASALT_VOLTA_PCIE_PF_MIN", 0.0);
+        p.cap = std::min<int>(p.cap, (int) (slots - 2 * basalt::kernels::kDmPfMax));
+        d.pcie_pfn = pfn;
+        d.pcie_pf_off = (int64_t) (slots - 2 * basalt::kernels::kDmPfMax) * (int64_t) lay.max_blob;   // [parity][kDmPfMax]
+        if (cudaMalloc((void**) &d.pcie_pf, 2 * sizeof(basalt::kernels::DmPcieFetch)) != cudaSuccess ||
+            cudaMemset(d.pcie_pf, 0, 2 * sizeof(basalt::kernels::DmPcieFetch)) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&d.pcie_pf_s, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&d.pcie_pf_sel, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&d.pcie_pf_fork, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&d.pcie_pf_done, cudaEventDisableTiming) != cudaSuccess ||
+            cudaMalloc((void**) &d.pcie_pfl, (size_t) entries * (size_t) g.n_expert * 4) != cudaSuccess) {
+            cudaGetLastError();
+            err = "verify: PCIe prefetch buffers";
+            return false;
+        }
+    } else if (pfn > 0) {
+        basalt::log::warn("basalt verify", "PCIe prefetch off: it needs BASALT_VOLTA_PCIE=1, the side stream, <= 512 experts and staging");
+    }
     // device memory, not mapped: every route block reads them, and a mapped read there cost ~130 us a layer (nsys)
     if (basalt::core::device_copy(d.m_ppar, &p, sizeof p, cudaMemcpyHostToDevice) != cudaSuccess) {
         cudaGetLastError();
@@ -145,10 +168,10 @@ static bool dm_pcie_init(DecMoe& d, ExpertSource* src, const ModelGeometry& g, i
         return false;
     }
     basalt::log::info("basalt verify", "PCIe tier %s: %lld of %lld experts have a host alias; up to %d blobs a layer, "
-                      "cpu %.0f us / bus %.0f us / fix %.0f us an expert, min %d misses, copies %s",
+                      "cpu %.0f us / bus %.0f us / fix %.0f us an expert, min %d misses, copies %s, prefetch %d",
                       d.pcie_mode == 2 ? "TEST (resident experts staged and compared, no share)" : "on",
                       (long long) have, (long long) LE, p.cap, p.cpu_us, p.bus_us, p.fix_us, p.min_miss,
-                      overlap ? "on a side stream" : "after the VRAM groups");
+                      overlap ? "on a side stream" : "after the VRAM groups", p.pf);
     return true;
 }
 
@@ -410,7 +433,7 @@ void Verifier::dm_free() {
     for (void* p : {(void*) d->res0, (void*) d->res1, (void*) d->plan, (void*) d->ctr, (void*) d->slot_off, d->vscr,
                     (void*) d->vsync, d->xq_pub, (void*) d->wstat,
                     (void*) d->ptab0, (void*) d->pub, (void*) d->cseen, (void*) d->landed,
-                    (void*) d->route_counts, (void*) d->pcie_src, (void*) d->m_ppar, d->pcie_scr, (void*) d->pcie, (void*) d->pcie_rows,
+                    (void*) d->route_counts, (void*) d->pcie_src, (void*) d->m_ppar, d->pcie_scr, (void*) d->pcie_pf, (void*) d->pcie_pfl, (void*) d->pcie, (void*) d->pcie_rows,
                     (void*) d->pcie_ctr})
         if (p) cudaFree(p);
     if (d->pin) cudaFreeHost(d->pin);
@@ -418,6 +441,9 @@ void Verifier::dm_free() {
     if (d->pcie_s) { cudaStreamSynchronize(d->pcie_s); cudaStreamDestroy(d->pcie_s); }
     if (d->pcie_fork) cudaEventDestroy(d->pcie_fork);
     if (d->pcie_join) cudaEventDestroy(d->pcie_join);
+    if (d->pcie_pf_s) { cudaStreamSynchronize(d->pcie_pf_s); cudaStreamDestroy(d->pcie_pf_s); }
+    for (cudaEvent_t ev : {d->pcie_pf_sel, d->pcie_pf_fork, d->pcie_pf_done})
+        if (ev) cudaEventDestroy(ev);
     for (void* h : {(void*) d->h_ring, (void*) d->h_x, (void*) d->h_xq, (void*) d->h_xh, (void*) d->h_w, (void*) d->h_rows})
         if (h) cudaFreeHost(h);
     delete d;

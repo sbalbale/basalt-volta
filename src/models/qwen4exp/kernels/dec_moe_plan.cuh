@@ -188,9 +188,23 @@ __device__ void dm_pcie_pick(const DmRouteArgs& a, const int32_t* ids, int32_t* 
     bool cand = tid < n && kind[tid] == -1 && e >= 0 && e < a.n_expert;
     for (int j = tid - tid % a.k; cand && j < tid; ++j) cand = ids[j] != e;
     if (cand) cand = a.pcie_src[e] != 0ull;
+    bool pfh = false;   // copied ahead (the previous layer's prediction): to the bus at no copy cost
+    if (cand && a.pcie_pf != nullptr && a.pcie_pf->layer == a.layer) {
+        const int np = min(a.pcie_pf->n, kDmPfMax);
+        for (int j = 0; j < np; ++j) pfh |= a.pcie_pf->ids[j] == e;
+    }
     __syncthreads();                       // every kind read before any is marked
-    if (cand) kind[tid] = -2;              // marked: a candidate
+    if (cand) kind[tid] = pfh ? -3 : -2;   // marked: a candidate (-3: prefetched)
     __syncthreads();
+    if (a.pcie_ctr != nullptr && blockIdx.x == 0 && a.mode != 2 && cand) {   // [5] distinct misses, [4] prefetched
+        bool first = true;
+        for (int j = 0; j < tid && first; ++j) first = !((kind[j] == -2 || kind[j] == -3) && ids[j] == e);
+        if (first) {
+            atomicAdd(a.pcie_ctr + 5, 1ull);
+            if (pfh) atomicAdd(a.pcie_ctr + 4, 1ull);
+        }
+    }
+    if (pfh) cand = false;
     int first = tid, rows = 0;
     if (cand) {
         for (int j = 0; j < n; ++j)
@@ -223,6 +237,7 @@ __device__ void dm_pcie_pick(const DmRouteArgs& a, const int32_t* ids, int32_t* 
     if (tid < kDmCap && cand && first == tid) tmp[tid] = rank;   // (every rows read above is done)
     __syncthreads();
     if (cand) kind[tid] = tmp[first] < s_nbus ? 1 : -1;
+    if (pfh) kind[tid] = 1;
     __syncthreads();
 }
 

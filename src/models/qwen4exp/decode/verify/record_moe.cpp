@@ -23,6 +23,7 @@
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 #include <exception>
 #include <string>
 
@@ -103,9 +104,9 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         const long long pcie_bb = (long long) lay.blob_bytes(l);
         auto pcie_stage = [&](cudaStream_t s, int blocks) {
             PdlScope pp(false);
-            dec_moe_pcie_plan(v_.ids_, P, n, (int) K, (int) g.n_expert, dmr.pcie_src + l * g.n_expert, dmr.m_ppar,
-                              v_.staging_, pcie_bb, dmr.pcie, s);
-            dec_moe_pcie_fetch(dmr.pcie, v_.staging_, pcie_bb, blocks, s);
+            dec_moe_pcie_planfetch(v_.ids_, P, n, (int) K, (int) g.n_expert, dmr.pcie_src + l * g.n_expert, dmr.m_ppar,
+                                   v_.staging_, pcie_bb, dmr.pcie, dmr.pcie_pfn > 0 ? dmr.pcie_pf + (l & 1) : nullptr,
+                                   (int) l, dmr.pcie_pfn > 0 ? dmr.pcie_ctr : nullptr, blocks, s);
         };
         const bool pcie_early = pcie && dmr.pcie_s != nullptr && dmr.pcie_scr != nullptr && !glue_on && !v_.prof_on_;
         const bool pcie_test = dmr.pcie_mode == 2;
@@ -120,7 +121,35 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                                 dmr.pcie_xh);
             else native_expert_grouped(L, pc->ptr, pc->start, pc->counts, pc->dst, pc->tok, cap, cap, gx, dmr.pcie_scr,
                                        pcie_out, dmr.pcie_s);   // (the VRAM call's launch shape)
+            // prefetch: the next layer's router on this layer's FFN input rows (before the join: mixed_ is this layer's
+            // until the combine); after the join the pick (once the previous copies ahead are done: they read the same
+            // lists and slots), which the next route waits for, and the copies on their own stream, which only a plan
+            // that uses a prefetched expert waits for (DmPcieFetch::landed)
+            basalt::kernels::DmPcieFetch* pf_go = nullptr;
+            long long pf_bb = 0;
+            if (dmr.pcie_pfn > 0 && l + 1 < v_.le_) {
+                const WeightRef* wr = LayerView(wt, l + 1).get("ffn_gate_inp.weight");
+                if (wr != nullptr && wr->bytes == (uint64_t) g.n_expert * (uint64_t) N * 2 && ((uintptr_t) wr->data & 3u) == 0) {
+                    pf_go = dmr.pcie_pf + ((l + 1) & 1);
+                    pf_bb = (long long) lay.blob_bytes(l + 1);
+                    bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wr->data, dmr.pcie_pfl, g.n_expert, N,
+                                              g.n_expert, n, dmr.pcie_s);
+                }
+            }
             cudaEventRecord(dmr.pcie_join, dmr.pcie_s);
+            if (pf_go != nullptr) {
+                if (dmr.pcie_pf_done_open) cudaStreamWaitEvent(dmr.pcie_s, dmr.pcie_pf_done, 0);
+                dec_moe_pcie_predict(dmr.pcie_pfl, n, (int) g.n_expert, (int) K, dmr.res0 + (l + 1) * g.n_expert,
+                                     dmr.pcie_src + (l + 1) * g.n_expert, dmr.m_ppar, (int) (l + 1),
+                                     v_.staging_ + dmr.pcie_pf_off + (((l + 1) & 1) ? basalt::kernels::kDmPfMax * (int64_t) lay.max_blob : 0),
+                                     pf_bb, pf_go, dmr.pcie_ctr, dmr.pcie_s);
+                cudaEventRecord(dmr.pcie_pf_sel, dmr.pcie_s);
+                dmr.pcie_pf_sel_open = true;
+                cudaStreamWaitEvent(dmr.pcie_pf_s, dmr.pcie_pf_sel, 0);
+                dec_moe_pcie_prefetch(pf_go, pf_bb, dmr.pcie_blocks, dmr.pcie_pf_s);
+                cudaEventRecord(dmr.pcie_pf_done, dmr.pcie_pf_s);
+                dmr.pcie_pf_done_open = true;
+            }
         }
         if (tty != 0) {   // MXFP8: CUDA0's groups (P->counts[0]) on the tiles, from the layer input's float rows
             v_.landed_glue_ = false;
@@ -157,6 +186,11 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             DmPcie* pc = dmr.pcie;
             if (pcie_early) {
                 cudaStreamWaitEvent(cs, dmr.pcie_join, 0);
+                if (dmr.pcie_pf_done_open && l + 1 >= v_.le_) {   // the window's last layer: the copies ahead join too
+                    cudaStreamWaitEvent(cs, dmr.pcie_pf_done, 0);
+                    dmr.pcie_pf_done_open = false;
+                    dmr.pcie_pf_sel_open = false;
+                }
             } else {
                 pcie_stage(cs, 160);
                 PdlScope pp(false);

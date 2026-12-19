@@ -43,6 +43,7 @@ struct DmPlan {
 };
 
 struct DmPcieParams;   // basalt-volta PCIe tier (below)
+struct DmPcieFetch;
 
 struct DmRouteArgs {
     const int32_t* ids = nullptr;    ///< device: n_tok * k routed experts
@@ -90,22 +91,42 @@ struct DmRouteArgs {
     unsigned int* pub_ctr = nullptr;
     unsigned int pub_target = 0;
     /// basalt-volta PCIe tier: this layer's [n_expert] device aliases of the pinned host copies (0: none) and the
-    /// split's live parameters (mapped).  Null: no PCIe share, every miss is the CPU pool's (upstream's tail).
+    /// split's parameters (device).  Null: no PCIe share, every miss is the CPU pool's (upstream's tail).
     const unsigned long long* pcie_src = nullptr;
     const DmPcieParams* pcie_par = nullptr;
+    /// the experts copied ahead for this layer (the previous layer's prediction; used only when its layer matches) and
+    /// the tier's counters (block 0 of the plan launch counts [4] prefetched misses, [5] distinct misses).  Null: none.
+    const DmPcieFetch* pcie_pf = nullptr;
+    unsigned long long* pcie_ctr = nullptr;
 };
 
 /// basalt-volta PCIe tier: the split of a layer's missed experts between the CPU pool and the bus, decided on the
 /// device per window.  A missed expert either runs on the pool (cpu_us, the pool's streaming time per expert) or is
 /// copied over PCIe into a VRAM staging slot (bus_us per blob, after fix_us of the card's own VRAM work) and computed
 /// there by the VRAM tier's kernels; the bus takes the n experts with the most rows that minimise
-/// max(cpu_us (m - n), fix_us + bus_us n), at most `cap`.  Mapped host memory: the host may retune it live.
+/// max(cpu_us (m - n), fix_us + bus_us n), at most `cap`.  Device memory, set once.  `pf` > 0: up to pf experts of
+/// the next layer are predicted (its router on this layer's FFN input) and copied ahead into their own slots; the
+/// route then takes a predicted miss to the bus at no copy cost (the exact routing decides, a wrong guess only costs
+/// the copy).
 struct DmPcieParams {
     float cpu_us = 85.0f, bus_us = 210.0f, fix_us = 40.0f;
     int cap = 0;         ///< staging slots (0: off)
     int test = 0;        ///< 1: also stage up to cap VRAM-resident experts and compare their rows bitwise (no kind change)
     int min_miss = 0;    ///< no bus share below this many distinct misses in the layer
-    int pad[2] = {};
+    int pf = 0;          ///< prefetch blobs per layer (0: off; at most kDmPfMax)
+    float pf_min = 0.0f; ///< the least predicted rows (the summed top-k probabilities over the window's tokens)
+};
+constexpr int kDmPfMax = 8;
+/// One layer's experts copied ahead: their ids, staging slots and host aliases (written by dec_moe_pcie_predict).
+struct DmPcieFetch {
+    int32_t layer;                       ///< the layer predicted
+    int32_t n;                           ///< experts copied ahead
+    int32_t landed;                      ///< 1 once the copies are done (the predict zeroes it; the plan waits for it
+                                         ///< only when the route used a prefetched expert)
+    int32_t done;                        ///< the copy launch's finished blocks
+    int32_t ids[kDmPfMax];
+    unsigned long long ptr[kDmPfMax];    ///< their staging slots
+    unsigned long long src[kDmPfMax];    ///< their host aliases
 };
 /// The PCIe groups of one layer (built on the device from the plan's kinds): native_expert_grouped's lists over the
 /// staging slots, and each slot's source alias.
@@ -115,12 +136,30 @@ struct DmPcie {
     int32_t dst[kDmCap];
     int32_t tok[kDmCap];
     unsigned long long ptr[kDmCap];  ///< the group's staging slot
-    unsigned long long src[kDmCap];  ///< blob b's host alias
+    unsigned long long src[kDmCap];  ///< blob b's host alias (the copies: [2] of them, prefetched blobs excluded)
+    unsigned long long fdst[kDmCap]; ///< copy b's staging slot
 };
 /// Plan the layer's PCIe groups from plan->kind (kind 1), or with par->test the first cap VRAM entries' experts.
+/// A group whose expert is in `pf` (for `layer`) points at its prefetched slot and is not copied again; ctr[6] +=
+/// the blobs copied on demand.
 void dec_moe_pcie_plan(const int32_t* ids, const DmPlan* plan, int n_tok, int k, int n_expert,
                        const unsigned long long* src_tab, const DmPcieParams* par, uint8_t* staging, long long blob,
-                       DmPcie* out, void* stream);
+                       DmPcie* out, const DmPcieFetch* pf, int layer, unsigned long long* ctr, void* stream);
+/// The next layer's likely misses from its router's logits on this layer's rows ([n_tok][n_expert], n_expert <= 512):
+/// each expert's summed softmax probability over the tokens whose top k it is in; the experts not resident (res < 0)
+/// with a host alias and at least par->pf_min of it, best first, up to par->pf, into `out` over the slots at
+/// `stage` (ctr[3] += their count).
+void dec_moe_pcie_predict(const float* logits, int n_tok, int n_expert, int k, const int32_t* res,
+                          const unsigned long long* src_tab, const DmPcieParams* par, int layer, uint8_t* stage,
+                          long long blob, DmPcieFetch* out, unsigned long long* ctr, void* stream);
+/// Copy `pf`'s blobs into their slots (as dec_moe_pcie_fetch), then set pf->landed (its own stream: the next layer's
+/// plan waits for that flag only when its route took a prefetched expert).
+void dec_moe_pcie_prefetch(const DmPcieFetch* pf, long long blob, int blocks, void* stream);
+/// dec_moe_pcie_plan and dec_moe_pcie_fetch in one launch of `blocks` blocks (each plans; block 0 writes `out`).
+void dec_moe_pcie_planfetch(const int32_t* ids, const DmPlan* plan, int n_tok, int k, int n_expert,
+                            const unsigned long long* src_tab, const DmPcieParams* par, uint8_t* staging, long long blob,
+                            DmPcie* out, const DmPcieFetch* pf, int layer, unsigned long long* ctr, int blocks,
+                            void* stream);
 /// Copy the planned blobs from their host aliases into the staging slots (SM loads over the link, `blocks` blocks).
 void dec_moe_pcie_fetch(const DmPcie* pc, uint8_t* staging, long long blob, int blocks, void* stream);
 /// par->test: compare the staged rows (test_rows) with the VRAM tier's (rows) bitwise; ctr[0] += rows compared,

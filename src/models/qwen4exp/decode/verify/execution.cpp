@@ -462,6 +462,18 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         dm_->wstat_windows = 0;
         dm_->wstat_t = 0;
     }
+    if (tail_on() && dm_->pcie_mode == 1 && dm_->pcie_pfn > 0 && ++dm_->pcie_windows == wstat_every) {
+        // basalt-volta BASALT_VOLTA_PCIE_PREFETCH: the last wstat_every windows' prediction against the route
+        unsigned long long c[8] = {};
+        basalt::core::device_copy(c, dm_->pcie_ctr, sizeof c, cudaMemcpyDeviceToHost);
+        unsigned long long d[8];
+        for (int i = 0; i < 8; ++i) { d[i] = c[i] - dm_->pcie_ctr_last[i]; dm_->pcie_ctr_last[i] = c[i]; }
+        basalt::log::raw("basalt verify: PCIe prefetch: %llu blobs copied ahead, %llu used (%.1f%%); %llu distinct misses, "
+                         "%.1f%% of them copied ahead; %llu blobs copied on demand\n", d[3], d[4],
+                         d[3] ? 100.0 * (double) d[4] / (double) d[3] : 0.0, d[5],
+                         d[5] ? 100.0 * (double) d[4] / (double) d[5] : 0.0, d[6]);
+        dm_->pcie_windows = 0;
+    }
     if (tail_on() && dm_->pcie_mode == 2 && ++dm_->pcie_windows == wstat_every) {
         // basalt-volta BASALT_VOLTA_PCIE=test: the staged rows against the VRAM tier's, cumulative
         unsigned long long c[3] = {};
