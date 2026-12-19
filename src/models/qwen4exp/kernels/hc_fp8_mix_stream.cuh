@@ -32,6 +32,9 @@ constexpr int stream_down_shared_bytes() { return kDownWeightBytes + Columns * G
 // repeat combine_stream_encode's CTA for every token; warps 0..15 then run a K segment's MMA chain each.  The staged and
 // normalized rows are written by lane `blockIdx.x` of every warp (the 32 CTAs share the writes); the injection dots by
 // CTA j for the injection row j.
+#ifdef BASALT_VOLTA
+__device__ int g_volta_hcdbg = 0;   // TEMP timing probe: 1 skip weight staging, 2 skip mma, 4 skip combine
+#endif
 template <int Columns, Mode M, bool Inject>
 __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const std::uint8_t* down_codes,
                                                                 const Bf* down_scales, const Bf* inject_w, float* staged,
@@ -46,6 +49,10 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, s = tid / 256, i = tid % 256;
     const int row0 = blockIdx.x * Rows;
     // the CTA's down rows, before the wait
+#ifdef BASALT_VOLTA
+    const int dbg = g_volta_hcdbg;
+    if (!(dbg & 1))
+#endif
     for (int c = tid; c < Rows * K / 16; c += 1024) {
         const int g = c / (K / 16), kc = c % (K / 16);   // row, 16-byte chunk of the row
         const int part = kc / (kDownSegmentK / 16), step = kc / 2 % kDownSteps, half = kc % 2;
@@ -76,6 +83,9 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
 #pragma unroll
     for (int t = 0; t < Columns; ++t) {
         sum[t] = 0;
+#ifdef BASALT_VOLTA
+        if (dbg & 4) { for (int k = 0; k < 8; ++k) v[t][k] = 1.0f; sum[t] = 8.0f; } else
+#endif
         combine8<M>(o, t, t * 4 + s, i * 8, v[t], sum[t], staged != nullptr && writer ? staged : nullptr,
                     M == Mode::Parts ? formed[t] : nullptr);
         // block_reduce_sum<256> over the stream's group
@@ -149,7 +159,11 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
     __syncthreads();
     const int g = lane / 4, q = lane % 4;
     float c[4]{};
+#ifdef BASALT_VOLTA
+    if (warp < Parts && !(dbg & 2)) {
+#else
     if (warp < Parts) {
+#endif
 #pragma unroll
         for (int j = 0; j < kDownSteps; ++j) {
             const std::uint8_t* wf = weights + ((warp * kDownSteps + j) * Rows + g) * 32;
