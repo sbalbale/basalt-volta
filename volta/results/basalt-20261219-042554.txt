@@ -1,0 +1,20 @@
+decode {"prompt_n": 48, "ttft": 0.31, "pp_tps": 152.9, "gen_n": 512, "tg_tps": 89.8, "wall": 6.0, "srv_pp": 161.2, "srv_tg": 89.8, "draft_acc": [214, 
+decode {"prompt_n": 48, "ttft": 0.09, "pp_tps": 537.3, "gen_n": 512, "tg_tps": 95.3, "wall": 5.4, "srv_pp": 74.7, "srv_tg": 95.2, "draft_acc": [231, 4
+prefill {"prompt_n": 17382, "ttft": 7.69, "pp_tps": 2261.3, "gen_n": 16, "tg_tps": 62.4, "wall": 7.9, "srv_pp": 2277.4, "srv_tg": 67.6, "draft_acc": [
+multi 2 {"per_stream_tg": [62.2, 65.1], "agg_tps": 112.4, "wall": 9.1}
+## q1_extract
+tg 114.8 wall 4.7 | {"facts": [{"subject": "User", "predicate": "moved from", "object": "Denver", "type": "event", "confidence": 0.95}, {"subject": "User", "predicate": "relocated to", "object": "Boise, last month", "type": "event", "confid
+## q2_code
+tg 107.9 wall 4.8 | ```python def merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:     """Merge overlapping/touching closed intervals; return sorted list."""     result: list[tuple[int, int]] = []     for start, e
+## q4_reason
+tg 107.0 wall 2.7 | **Ball's price:** $0.05 (bat = $1.05)  **Second youngest:** Dave (Alice > Bob > Carol > Dave > Eve)  **Count of 'r':** 6 (3 in "strawberry" + 3 in "raspberry")
+## q5_tool
+tg 92.2 wall 1.3 | [[{"index": 0, "id": "call_67e9a05660ed4cf3ba991a5f", "type": "function", "function": {"name": "get_weather", "arguments": ""}}], [{"index": 0, "function": {"arguments": "{"}}], [{"index": 0, "function": {"arguments": "\
+## q9_invoice
+tg 134.6 wall 8.7 | ```json {   "invoice_number": "A-77312",   "line_items": [     { "name": "Copper fittings 3/4in", "qty": 12, "unit": 4.85, "total": 58.20 },     { "name": "PEX tubing 100ft", "qty": 2, "unit": 39.99, "total": 79.98 },   
+## q6_needle230k
+222206 pp 2305.4 tg 73.2 amber-falcon-4402
+
+(Heads up: this appea
+Mem:              54          30           0           2          25          23
+DONE
