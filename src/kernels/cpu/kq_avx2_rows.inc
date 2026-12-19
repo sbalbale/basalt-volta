@@ -7,6 +7,9 @@
 // unpacked weight and scale vectors stay resident in YMM registers across all tokens without spilling, while dual/quad
 // int32 accumulators keep the AVX-VNNI latency chain short and preserve every integer sum and float FMA order.
 
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
 namespace basalt::kernels::cpu {
 namespace {
 
@@ -457,10 +460,38 @@ void q8_0_dot_r(const block_q8_0* const* x, int nb, const void* const* act, cons
         for (int t = 0; t < NT; ++t) res[k][t] = hsum_float_8(acc[k][t]);
 }
 
+#if defined(BASALT_VOLTA)
+// Software prefetch distance in bytes for an expert's row stream (volta). The pool reads the experts that missed the
+// VRAM cache straight from DRAM, one contiguous row range per task; the L2 streamer stops at every 4 KB page and
+// ramps up again, so a hint 1 KB ahead keeps the reads in flight: 29.8 -> 32.5 GB/s per batch on the i7-9700K
+// (STREAM 35.5), 87 -> 80 us per Q6_K expert (hpool lab, 2-4 experts x 3 tokens; 1-4 KB all within 1%).
+// BASALT_VOLTA_PF overrides it (0 = off). A hint only: the dot products and their order are unchanged.
+inline int volta_pf_dist() {
+    static const int d = [] { const char* e = std::getenv("BASALT_VOLTA_PF"); return e ? std::atoi(e) : 1024; }();
+    return d;
+}
+#endif
+
 template<int NT, typename DotFn>
 void rows_loop(DotFn dot, const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0,
                int r1) {
     float s[NT];
+#if defined(BASALT_VOLTA)
+    const int pf = volta_pf_dist();
+    if (pf > 0) {
+        // the rows [r0, r1) are one contiguous stream; touch the lines `pf` bytes ahead of each row, never past r1
+        const uint8_t* const end = w + (size_t) r1 * row_bytes;
+        for (int r = r0; r < r1; ++r) {
+            const uint8_t* row = w + (size_t) r * row_bytes;
+            const uint8_t* a = (const uint8_t*) ((uintptr_t) (row + pf) & ~(uintptr_t) 63);
+            const uint8_t* b = std::min(row + pf + row_bytes, end);
+            for (; a < b; a += 64) _mm_prefetch((const char*) a, _MM_HINT_T0);
+            dot(row, nb, act, s);
+            for (int t = 0; t < NT; ++t) out[t][r] = s[t];
+        }
+        return;
+    }
+#endif
     for (int r = r0; r < r1; ++r) {
         dot(w + (size_t) r * row_bytes, nb, act, s);
         for (int t = 0; t < NT; ++t) out[t][r] = s[t];
