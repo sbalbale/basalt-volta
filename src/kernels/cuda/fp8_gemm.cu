@@ -3,6 +3,9 @@
 #include "basalt/log.hpp"
 #include "basalt/kernels/fp8_gemm.hpp"
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
+#ifdef BASALT_VOLTA
+#include "volta/fp8_hmma_volta.cuh"
+#endif
 
 #include <cuda.h>
 
@@ -123,6 +126,14 @@ template <class Output>
 void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
 #ifdef BASALT_VOLTA
+    // basalt-volta: FP32 rows (the hc down product) on the native tensor cores (volta/fp8_hmma_volta.cuh)
+    if constexpr (std::is_same_v<Output, LinearF32Output>) {
+        if (g.rows % 64 == 0 && g.k % 32 == 0) {
+            volta_fp8_hmma::linear_f32(g.x, g.x_scales, g.w, g.w_scales, out.data, g.rows, g.k, g.tokens, s);
+            FP8_TMA_CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
     // no TMA on sm_70: the cp.async (software) tile kernel, looped over token slices
     launch_fp8_a8_mma<Fp8A8T16R64K128>(p, out, LinearIdentityEpilogue{}, s);
     return;

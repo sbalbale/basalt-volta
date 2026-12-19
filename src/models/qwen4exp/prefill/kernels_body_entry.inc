@@ -92,6 +92,15 @@ void gr_up_mix_q_t(const float* lo, int8_t* lq, float* ls, const int8_t* wq, con
     if (T <= 0) return;
     gr_silu_q_kernel<F8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(lo, lq, ls, T);
     check("gr_silu_q");
+#ifdef BASALT_VOLTA
+    if constexpr (F8) {   // basalt-volta: the tensor-core form
+        const dim3 g8(N / UV_BD, (unsigned) ((T + UV::BM - 1) / UV::BM));
+        gr_up_mix_f8_hmma_kernel<<<g8, UV::kThreads, UV_SMEM, (cudaStream_t) stream>>>(
+            (const uint8_t*) lq, ls, (const uint8_t*) wq, (const uint16_t*) ws, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        check("gr_up_mix_q");
+        return;
+    }
+#endif
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
     gr_up_mix_q_kernel<F8><<<grid, 256, UM_SMEM, (cudaStream_t) stream>>>(lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16,
                                                                           mixed_h, T);

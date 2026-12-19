@@ -1,6 +1,7 @@
 // src/models/qwen4exp/prefill/kernels.cu - see include/basalt/models/qwen4exp/prefill/kernels.hpp.
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "volta/volta_compat.cuh"  // basalt-volta
+#include "volta/fp8_hmma_volta.cuh"  // basalt-volta
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
 #include "basalt/prefill/i8_gemm.hpp"

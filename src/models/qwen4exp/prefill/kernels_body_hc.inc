@@ -354,6 +354,101 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
                                                                     (uint32_t) hf(s4[2]) | ((uint32_t) hf(s4[3]) << 16));
         }
 }
+#ifdef BASALT_VOLTA
+// basalt-volta: gr_up_mix_q<true> (E4M3 x E4M3) on the native Volta tensor cores (volta/fp8_hmma_volta.cuh: codes
+// widened to f16 exactly, f32 HMMA sums over k in order, four products a step - the chain volta_hmma's m16n8k32 form
+// runs, so the gate sums are HEAD's bit for bit).  A block: 64 tokens x 32 columns d of all HC streams; a warp: 32
+// tokens x 16 d x HC (its n16 tile c is stream c); 168 registers, three blocks an SM (2.3 ms at 17,408 tokens; the
+// 128-token tile at two blocks: 2.6 ms).  The gate sums go through shared memory, a warp row at a time, and
+// the mix reads them as gr_up_mix_q_kernel does: four adjacent d a thread, its arithmetic element for element.
+#ifndef UV_BMX
+#define UV_BMX 64
+#define UV_MINB 3
+#endif
+using UV = volta_fp8_hmma::Tile<UV_BMX, 128, 2, 2>;
+constexpr int UV_BD = UV::BN / HC, UV_GS = UV::BN + 4;   // gate tile row stride (floats)
+constexpr int UV_SMEM = UV::kSmem > UV::WTM * UV_GS * 4 ? UV::kSmem : UV::WTM * UV_GS * 4;
+static_assert(HC == 4 && UV::WTN == HC * 16 && UV::WN * 16 == UV_BD && UV::WTM % 16 == 0 &&
+                  N % UV_BD == 0 && LR % UV::BK == 0 && UV::kThreads == 128,
+              "gr_up_mix_f8 hmma tiles");
+__global__ void __launch_bounds__(UV::kThreads, UV_MINB)
+    gr_up_mix_f8_hmma_kernel(const uint8_t* __restrict__ lq, const float* __restrict__ ls, const uint8_t* __restrict__ wq,
+                             const uint16_t* __restrict__ ws, const uint16_t* __restrict__ R, const float* __restrict__ rs,
+                             const float* __restrict__ w, float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
+                             uint16_t* __restrict__ mixed_h, int64_t T) {
+    extern __shared__ __align__(16) uint8_t uv_smem[];
+    const int64_t t0 = (int64_t) blockIdx.y * UV::BM;
+    const int d0 = (int) blockIdx.x * UV_BD;
+    const int tid = threadIdx.x, wm = (tid >> 5) % UV::WM;
+    float acc[UV::MT][UV::NT][8];
+    // B row r (output column n = r): warp half r / 64, stream (r % 64) / 16, d = d0 + 16 (r / 64) + r % 16
+    volta_fp8_hmma::mainloop<UV>(
+        acc, [&](int r) { return t0 + r < T ? lq + (t0 + r) * LR : (const uint8_t*) nullptr; },
+        [&](int r) { return wq + ((int64_t) ((r & 63) >> 4) * N + d0 + 16 * (r >> 6) + (r & 15)) * LR; }, LR, uv_smem);
+    const volta_fp8_hmma::Frag<UV> f;
+    float* gs = reinterpret_cast<float*>(uv_smem);   // [WTM tokens][c * 32 + d - d0]
+    const int dq = 4 * (tid & 7), tq = tid >> 3;      // the mix: d0 + dq .. + 3, tokens tq + 16 j
+    const int d = d0 + dq;
+#pragma unroll 1
+    for (int half = 0; half < UV::WM; ++half) {
+        if (wm == half) {
+#pragma unroll
+            for (int mt = 0; mt < UV::MT; ++mt)
+#pragma unroll
+                for (int c = 0; c < HC; ++c)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int n = f.n(c, i);
+                        gs[(f.m(mt, i) - half * UV::WTM) * UV_GS + c * UV_BD + 16 * (n >> 6) + (n & 15)] = acc[mt][c][i];
+                    }
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int j = 0; j < UV::WTM / 16; ++j) {
+            const int tl = tq + 16 * j;
+            const int64_t t = t0 + half * UV::WTM + tl;
+            if (t >= T) break;
+            const float sa = ls[t];
+            const float4 r4 = *reinterpret_cast<const float4*>(rs + t * HC);
+            const float rsc[HC] = {r4.x, r4.y, r4.z, r4.w};
+            float s4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                const uint2 ru = *reinterpret_cast<const uint2*>(R + t * D + c * N + d);
+                const float4 wv = *reinterpret_cast<const float4*>(w + c * N + d);
+                const uint2 b4 = *reinterpret_cast<const uint2*>(ws + c * N + d);
+                const float4 g4 = *reinterpret_cast<const float4*>(gs + tl * UV_GS + c * UV_BD + dq);
+                const float sw[4] = {__uint_as_float(b4.x << 16), __uint_as_float(b4.x & 0xffff0000u),
+                                     __uint_as_float(b4.y << 16), __uint_as_float(b4.y & 0xffff0000u)};
+                const float rv4[4] = {__uint_as_float(ru.x << 16), __uint_as_float(ru.x & 0xffff0000u),
+                                      __uint_as_float(ru.y << 16), __uint_as_float(ru.y & 0xffff0000u)};
+                const float wv4[4] = {wv.x, wv.y, wv.z, wv.w};
+                const float gv4[4] = {g4.x, g4.y, g4.z, g4.w};
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float gk = gv4[k] * sa * sw[k];
+                    const float xk = rv4[k] * rsc[c] * wv4[k];
+                    s4[k] = fmaf(xk, sigm(gk), s4[k]);
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) s4[k] /= (float) HC;
+            const int64_t o = t * N + d;
+            if (mixed) {
+                *reinterpret_cast<float2*>(mixed + o) = make_float2(s4[0], s4[1]);
+                *reinterpret_cast<float2*>(mixed + o + 2) = make_float2(s4[2], s4[3]);
+            }
+            if (mixed16)
+                *reinterpret_cast<uint2*>(mixed16 + o) = make_uint2((uint32_t) bf(s4[0]) | ((uint32_t) bf(s4[1]) << 16),
+                                                                    (uint32_t) bf(s4[2]) | ((uint32_t) bf(s4[3]) << 16));
+            if (mixed_h)
+                *reinterpret_cast<uint2*>(mixed_h + o) = make_uint2((uint32_t) hf(s4[0]) | ((uint32_t) hf(s4[1]) << 16),
+                                                                    (uint32_t) hf(s4[2]) | ((uint32_t) hf(s4[3]) << 16));
+        }
+        __syncthreads();
+    }
+}
+#endif
 // gr_silu then i8::quantize of its BF16 rows (i8_rows.cuh: the same codes and scale): a warp per token
 // F8: E4M3 codes of the FP32 values with the scale amax / 448 (fp8_a8_quantize's), in place of the int8 image of the
 // BF16 rows
