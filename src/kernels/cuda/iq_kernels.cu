@@ -43,6 +43,7 @@
 #include "mxfp4_cpasync.cuh"
 #include "mxfp4_expert_staged.cuh"
 #include "iq_kernels_quant.cuh"
+#include "q6k_volta.cuh"   // basalt-volta: Q6_K experts on sm_70
 #include "iq_kernels_launch.cuh"
 
 #ifndef IQ_DEV_ONLY   // host side: another translation unit takes only the device code above
@@ -493,6 +494,26 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         Lh.up_off = L.up_off + (size_t) Lh.n_ff * L.up_row;
     }
     const NativeExpertLayout& Lg = Lh;
+#ifdef BASALT_VOLTA
+    // basalt-volta: Q6_K experts at 2048 x 512 on q6k_volta.cuh's kernels (each call's value as the dp4a kernels
+    // below form it; the SwiGLU pass unchanged)
+    if constexpr (ACT == Act::Plain) {
+        if (!v1 && !g_old_kernels && q6v::usable(L)) {
+            if (g_exp_phase != 2) {
+                q6v::gate_up(s, (int) gy, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                check("native_expert_grouped/gu");
+                const long long nh = (long long) cap_entries * L.n_ff;
+                swiglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, grp_start, n_groups,
+                                                                                        (int) L.n_ff, hq);
+                check("native_expert_grouped/swiglu");
+            }
+            if (g_exp_phase == 1) return;
+            q6v::down(s, (int) gy, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            check("native_expert_grouped/down");
+            return;
+        }
+    }
+#endif
     const dim3 ggu((unsigned) ((2 * Lg.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
     if (g_exp_phase != 2) {
     if (ACT == Act::Relu2 && (L.up_type != L.gu_type || L.n_ff % 64 != 0)) {

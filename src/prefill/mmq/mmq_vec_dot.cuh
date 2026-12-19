@@ -405,7 +405,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             xa[n] = *(const int4   *) (x_qs + i*sram_stride + k0);
             xb[n] = *(const int4   *) (x_qs + i*sram_stride + k0 + 4);
             dA[n] = *(const float2 *) (x_df + i*sram_stride + k0/4);
-            nM[n] = -12582912.0f * dA[n].x;   // exact: dA has at most 4 significant bits
+            nM[n] = -12582912.0f * dA[n].x;   // exact for NVFP4: dA has at most 4 significant bits (unused for Q6_K)
         }
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
@@ -424,8 +424,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 c1 = ggml_cuda_dp4a(xb[n].y, yb.y, c1);
                 c1 = ggml_cuda_dp4a(xb[n].z, yb.z, c1);
                 c1 = ggml_cuda_dp4a(xb[n].w, yb.w, c1);
-                // C0*dA0 rounded once: (C0 + 1.5*2^23)*dA0 - 1.5*2^23*dA0 in one fma, its addend exact
-                const float t  = fmaf(__int_as_float(c0), dA[n].x, nM[n]);
+                // C0*dA0 rounded once: NVFP4's (C0 + 1.5*2^23)*dA0 - 1.5*2^23*dA0 in one fma, its addend exact;
+                // Q6_K's dA (d * scale) has too many significant bits for that addend, so C0 exactly, then the product
+                float t;
+                if constexpr (type == GGML_TYPE_NVFP4) t = fmaf(__int_as_float(c0), dA[n].x, nM[n]);
+                else t = (__int_as_float(c0) - 12582912.0f) * dA[n].x;
                 const float C1 = __int_as_float(c1) - 12582912.0f;
                 sum[(j0/nwarps)*ni + n] += dB*(C1*dA[n].y + t);
             }
