@@ -1,0 +1,23 @@
+{
+ "bench": "kld",
+ "model": "qwen4-35b-a3b",
+ "url": "http://127.0.0.1:8093/v1",
+ "mode": "chat",
+ "logprobs": true,
+ "n": 2048,
+ "next_token_acc": 0.1494140625,
+ "wilson95": [
+  0.1346310037500201,
+  0.16550990381321476
+ ],
+ "target_in_topk": 0.6171875,
+ "nll_mean_when_in_topk": 4.0725105142405065,
+ "topk_mass_mean": 0.9805317596430333,
+ "settings": {
+  "ctx": 1024,
+  "chunks": 16,
+  "stride": 4,
+  "top": 20,
+  "seed": 1234
+ }
+}

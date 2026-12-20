@@ -1,0 +1,120 @@
+{
+ "bench": "ruler",
+ "model": "qwen4-35b-a3b",
+ "url": "http://127.0.0.1:8093/v1",
+ "n": 90,
+ "data": "ruler_seed1234_32kx8_128kx4_230kx3.jsonl",
+ "by_length": {
+  "32000": {
+   "ALL": {
+    "score": 0.9583333333333334,
+    "n": 48
+   },
+   "cwe": {
+    "score": 1.0,
+    "n": 8
+   },
+   "niah_multikey": {
+    "score": 1.0,
+    "n": 8
+   },
+   "niah_multiquery": {
+    "score": 1.0,
+    "n": 8
+   },
+   "niah_multivalue": {
+    "score": 1.0,
+    "n": 8
+   },
+   "qa": {
+    "score": 0.75,
+    "n": 8
+   },
+   "vt": {
+    "score": 1.0,
+    "n": 8
+   }
+  },
+  "128000": {
+   "ALL": {
+    "score": 1.0,
+    "n": 24
+   },
+   "cwe": {
+    "score": 1.0,
+    "n": 4
+   },
+   "niah_multikey": {
+    "score": 1.0,
+    "n": 4
+   },
+   "niah_multiquery": {
+    "score": 1.0,
+    "n": 4
+   },
+   "niah_multivalue": {
+    "score": 1.0,
+    "n": 4
+   },
+   "qa": {
+    "score": 1.0,
+    "n": 4
+   },
+   "vt": {
+    "score": 1.0,
+    "n": 4
+   }
+  },
+  "230000": {
+   "ALL": {
+    "score": 1.0,
+    "n": 18
+   },
+   "cwe": {
+    "score": 1.0,
+    "n": 3
+   },
+   "niah_multikey": {
+    "score": 1.0,
+    "n": 3
+   },
+   "niah_multiquery": {
+    "score": 1.0,
+    "n": 3
+   },
+   "niah_multivalue": {
+    "score": 1.0,
+    "n": 3
+   },
+   "qa": {
+    "score": 1.0,
+    "n": 3
+   },
+   "vt": {
+    "score": 1.0,
+    "n": 3
+   }
+  }
+ },
+ "overall": 0.9777777777777777,
+ "prompt_tokens_range": {
+  "32000": [
+   31816,
+   31983
+  ],
+  "128000": [
+   127929,
+   127992
+  ],
+  "230000": [
+   229837,
+   229981
+  ]
+ },
+ "settings": {
+  "thinking": "off",
+  "max_tokens": 256,
+  "profile": "greedy",
+  "plan": "32k:8,128k:4,230k:3"
+ }
+}
