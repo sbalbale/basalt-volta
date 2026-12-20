@@ -1,0 +1,85 @@
+name: volta-ci
+
+# CI for the basalt-volta fork. Upstream's workflows (ci, close-inactive, pr-labels) are disabled on this repo: they build
+# for sm_120 with CUDA 13, and this branch builds for sm_70 only (CUDA 13 dropped sm_70). This runs upstream's lint
+# scripts and a compile-only sm_70 build of qwen4exp with CUDA 12.8. No GPU is available, so nothing is run on a card.
+on:
+  push:
+    branches: [volta]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+      - "volta/results/**"
+  pull_request:
+    branches: [volta]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: volta-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Platform boundary
+        run: tools/check_platform_boundary.sh
+      - name: Engine log lines
+        run: tools/check_stderr_logging.sh
+      - name: Build structure
+        run: tools/check_cu_includes.sh
+      # upstream's check_file_lines.py is left out: the Volta variants push several kernel files past upstream's
+      # 1,000-line limit, and volta/results holds .out/.jsonl logs it does not classify
+      - name: Flag table
+        run: python3 tools/flags/gen.py --check
+
+  build-sm70:
+    runs-on: ubuntu-24.04
+    # the MMQ objects take about 1.5 h at -j2 on a 6-core host; the runner has 4 cores and 16 GB
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Cache CUDA 12.8
+        id: cuda-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /usr/local/cuda-12.8
+          key: cuda-linux-x64-12.8-v1
+
+      - name: CUDA 12.8 toolkit
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-8 cuda-cudart-dev-12-8 cuda-cccl-12-8 cuda-nvrtc-dev-12-8 cuda-nvtx-12-8 libcublas-dev-12-8
+
+      - name: Build tools and environment
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build
+          echo /usr/local/cuda-12.8/bin >> "$GITHUB_PATH"
+          echo CUDA_PATH=/usr/local/cuda-12.8 >> "$GITHUB_ENV"
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CUDA_ARCHITECTURES=70
+          -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc
+          -DBASALT_MODELS=qwen4exp
+          -DBASALT_PYTHON_ENV=OFF
+
+      - name: Build
+        run: cmake --build build -j 3 -- -k 0

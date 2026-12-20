@@ -15,6 +15,11 @@ Basalt is written by Jesús Gulfo ([jesdga95](https://github.com/jesdga95)) and 
 Branch `volta`, based on upstream 72a7274. The upstream README follows below the line, unchanged; its requirements
 (Blackwell, CUDA 13) do not apply to this fork's Volta build.
 
+**This fork builds for sm_70 only.** The Volta changes replace the sm_80+ instructions in the shared kernels, so a Blackwell
+(sm_120/121) build of this branch does not compile. On a Blackwell card, use upstream Basalt. CUDA 13 also dropped sm_70,
+so build with CUDA 12.x (tested with 12.8). The fork's CI (`.github/workflows/volta-ci.yml`) runs upstream's lint scripts
+and a compile-only sm_70 build of `qwen4exp` with CUDA 12.8; upstream's own workflows are disabled on this repo.
+
 ## Status
 
 Tested on:

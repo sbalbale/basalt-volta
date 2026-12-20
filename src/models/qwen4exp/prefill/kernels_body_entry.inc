@@ -114,7 +114,7 @@ bool gr_up_mix_h(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, 
     check("uh_code");
     const dim3 g8(N / UV_BD, (unsigned) ((T + UV::BM - 1) / UV::BM));
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
-    if (cmp) {   // the deviation from gr_up_mix_kernel on this launch's rows (FP32 mixed outputs), to stderr
+    if (cmp) {   // the deviation from gr_up_mix_kernel on this launch's rows (FP32 mixed outputs), as a log line
         static float* buf = nullptr;
         static unsigned* stats = nullptr;
         static int64_t cap = 0;
@@ -142,7 +142,7 @@ bool gr_up_mix_h(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, 
         std::memcpy(&nd, h + 6, sizeof nd);
         float mx;
         std::memcpy(&mx, h, sizeof mx);
-        std::fprintf(stderr, "upmix-cmp %d T %lld bad %d %d inexact_tokens %d inexact_rows %d max_abs %.4g rms_dev %.4g rms_ref %.4g bf16_diff %llu/%lld\n",
+        basalt::log::info("upmix-cmp", "%d T %lld bad %d %d inexact_tokens %d inexact_rows %d max_abs %.4g rms_dev %.4g rms_ref %.4g bf16_diff %llu/%lld",
                      calls++, (long long) T, hb[0], hb[1], hb[2], hb[3], (double) mx, std::sqrt(sd[0] / (double) (T * N)),
                      std::sqrt(sd[1] / (double) (T * N)), nd, (long long) (T * N));
     }
