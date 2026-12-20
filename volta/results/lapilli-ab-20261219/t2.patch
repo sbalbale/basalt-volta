@@ -1,0 +1,171 @@
+diff --git a/include/basalt/kernels/gdn_window.hpp b/include/basalt/kernels/gdn_window.hpp
+index f48b87b297..e4f95c82a5 100644
+--- a/include/basalt/kernels/gdn_window.hpp
++++ b/include/basalt/kernels/gdn_window.hpp
+@@ -98,8 +98,10 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off,
+ /// (`gates`): every segment's conv, q/k L2 norm and h (once per channel), its recurrence (dec_gdn_rec_split's sums, no
+ /// clusters, so several segments run in one wave), then dec_gdn_rec_norm over those rows.  a.o: the raw output, laid out
+ /// as y (it may be a.y: each value is read and then written by one thread).
++/// trees: a segment may be a tree (its tree_parent, read on the card); false when every segment is a chain (basalt-volta,
++/// after Lapilli): kernels without the tree code, the same bits.
+ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
+-                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates);
++                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates, bool trees = true);
+ /// The gates of rows [0, n_tok) and every value head (a.nk = 0): alpha [n_tok][h_v] at `gates`, then beta, the values
+ /// the recurrence kernels compute.  Reads a.x, a.w_alpha, a.w_beta, a.dt, a.ssm_a only.
+ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream);
+diff --git a/src/kernels/cuda/gdn_window.cu b/src/kernels/cuda/gdn_window.cu
+index 2033fb8e81..fb807a47ea 100644
+--- a/src/kernels/cuda/gdn_window.cu
++++ b/src/kernels/cuda/gdn_window.cu
+@@ -209,8 +209,11 @@ using DmRecClusterPtr = cg::cluster_group*;
+ #endif
+ 
+ // One block of a head's cluster.  `head` = the launch's value head (head_map), `rank` = its column group.  SPLIT: no cluster and no z; the
+-// head's raw output goes to a.o for dec_gdn_rec_norm.
+-template<int MAXT, int NJ, bool SPLIT, bool SUB = false, class Smem = RecSmem<NJ, rec_rows(MAXT), SPLIT>>
++// head's raw output goes to a.o for dec_gdn_rec_norm.  TREES: a.tree_parent read at run time (a tree's factorized
++// recurrence); false (basalt-volta, after Lapilli's commits 4de7bee7 / 105f2cf1, MIT): a chain's instance with no tree
++// code compiled, so its runtime-indexed conv rows (conv_silu_tree) no longer put xq / xk / xv in local memory.  A
++// chain's arithmetic is the same either way.
++template<int MAXT, int NJ, bool SPLIT, bool SUB = false, bool TREES = true, class Smem = RecSmem<NJ, rec_rows(MAXT), SPLIT>>
+ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, int rank, Smem& sm,
+                                           DmRecClusterPtr cluster) {
+     const int rg = threadIdx.x / 32, lane = threadIdx.x % 32, tid = threadIdx.x;
+@@ -301,7 +304,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head,
+ 
+     // ---- conv + SiLU of the head's q and k channels (L2-normalized) and of the block's v columns
+     float yq[MAXT], yk[MAXT];
+-    const bool is_tree = a.tree_parent != nullptr;
++    const bool is_tree = TREES && a.tree_parent != nullptr;
+ #pragma unroll
+     for (int t = 0; t < MAXT; ++t) {
+         if (t >= T) break;
+@@ -506,10 +509,10 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel
+ }
+ #endif  // !DM_REC_NO_CLUSTERS
+ 
+-template<int MAXT, int NJ>
++template<int MAXT, int NJ, bool TREES = true>
+ __global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T) {
+     __shared__ RecSmem<NJ, rec_rows(MAXT), true> sm;
+-    rec_block<MAXT, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
++    rec_block<MAXT, NJ, true, false, TREES>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
+ }
+ 
+ #ifdef BASALT_VOLTA
+@@ -774,7 +777,7 @@ struct SegConvSmem {
+     float x[2][MAXT][S];
+     float part[2][MAXT][RG];
+ };
+-template<int MAXT>
++template<int MAXT, bool TREES = true>   // TREES false: every segment a chain, no tree code
+ __global__ void __launch_bounds__(S) seg_conv_kernel(const DecRecArgs a0, const SegRow* rows, size_t state_off,
+                                                      const SegDst* dst, size_t off_c, size_t off_hv, const float* gates,
+                                                      int n_tok) {
+@@ -785,7 +788,7 @@ __global__ void __launch_bounds__(S) seg_conv_kernel(const DecRecArgs a0, const
+     const int T = r.n, tid = threadIdx.x, rg = tid / 32, lane = tid % 32;
+     const int qk = S * a.h_k, C = a.C;
+     const float* hist = a.state + (size_t) S * a.h_v * S;
+-    const bool is_tree = a.tree_parent != nullptr;
++    const bool is_tree = TREES && a.tree_parent != nullptr;
+     const auto conv = [&](const float (&h)[3], const float (&w)[4], const float* xs, int t) {   // conv_silu(_tree)'s sums
+         float v0, v1, v2;
+         if (is_tree) {
+@@ -875,7 +878,7 @@ struct SegRecSmem {
+     float red_kv[2][RG][32], red_o[2][RG][32];
+     float g[MAXT], b[MAXT], gt[MAXT];
+ };
+-template<int MAXT>
++template<int MAXT, bool TREES = true>   // TREES false: every segment a chain, no tree code
+ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0, const SegRow* rows, size_t state_off,
+                                                              const SegDst* dst, size_t off_c, size_t off_hv,
+                                                              const float* gates, int n_tok) {
+@@ -905,7 +908,7 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
+     cp_async_wait();
+     __syncthreads();
+     float* out = a.o + head * S + col;
+-    if (a.tree_parent != nullptr) {   // rec_block's factorized tree recurrence
++    if (TREES && a.tree_parent != nullptr) {   // rec_block's factorized tree recurrence
+         const auto dot128 = [&](const float* x, const float* y) {
+             float acc = 0.0f;
+ #pragma unroll
+@@ -1055,12 +1058,18 @@ static void by_width(int n_embd, int max_t, L launch) {
+ template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
+ #endif
+ template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
++template<int MAXT, int NJ> struct SplitChainK { static constexpr auto f = rec_split_kernel<MAXT, NJ, false>; };   // no tree code
+ #ifndef BASALT_VOLTA
+ template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
+ #endif
+ 
+ void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream);
+ void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream);
++// basalt-volta A/B: BASALT_VOLTA_GDN_TREES=1 runs chains on the kernels that carry the tree code (the previous kernels)
++static bool gdn_chain_trees() {
++    static const bool on = [] { const char* e = std::getenv("BASALT_VOLTA_GDN_TREES"); return e != nullptr && e[0] == '1'; }();
++    return on;
++}
+ #ifdef BASALT_VOLTA
+ // basalt-volta: no thread-block clusters below sm_90, so the recurrence is the split kernel (raw output to a.o) and the
+ // gated norm after it. a.o is a grow-only scratch when the caller gave none; it is sized before any graph capture by
+@@ -1158,7 +1167,7 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
+ }
+ 
+ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
+-                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates) {
++                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates, bool trees) {
+     if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || n_tok < 1 || n_tok > kDecBatchRows || !rows || !a.o || !gates ||
+         !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || a.nk != 0) {
+         basalt::log::error("basalt", "dec_gdn_rec_seg_split: invalid arguments");
+@@ -1171,7 +1180,12 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
+         launch_pdl(rec, dim3((unsigned) (a.h_v * 4), (unsigned) n_rows), dim3(S), 0, s, a, rows, state_off, dst, off_c, off_hv, gates,
+                    n_tok);
+     };
+-    if (max_n <= 2) launch(seg_conv_kernel<2>, rec_split_seg_kernel<2>);
++    if (!trees) {   // every segment a chain: the kernels without the tree code
++        if (max_n <= 2) launch(seg_conv_kernel<2, false>, rec_split_seg_kernel<2, false>);
++        else if (max_n <= 4) launch(seg_conv_kernel<4, false>, rec_split_seg_kernel<4, false>);
++        else if (max_n <= 8) launch(seg_conv_kernel<8, false>, rec_split_seg_kernel<8, false>);
++        else launch(seg_conv_kernel<16, false>, rec_split_seg_kernel<16, false>);
++    } else if (max_n <= 2) launch(seg_conv_kernel<2>, rec_split_seg_kernel<2>);
+     else if (max_n <= 4) launch(seg_conv_kernel<4>, rec_split_seg_kernel<4>);
+     else if (max_n <= 8) launch(seg_conv_kernel<8>, rec_split_seg_kernel<8>);
+     else launch(seg_conv_kernel<16>, rec_split_seg_kernel<16>);
+@@ -1195,7 +1209,10 @@ void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
+         else launch_pdl(two ? volta_rec_split_kernel<2, 10> : volta_rec_split_kernel<4, 10>, grid, block, 0, s, a, n_tok);
+     } else
+ #endif
+-    by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
++    if (a.tree_parent == nullptr && !gdn_chain_trees())   // a chain: the instance without the tree code (the same bits)
++        by_width<SplitChainK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
++    else
++        by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
+     const cudaError_t e = cudaGetLastError();
+     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_split: %s", cudaGetErrorString(e)); std::exit(1); }
+ }
+diff --git a/src/models/qwen4exp/decode/verify/record_gdn.cpp b/src/models/qwen4exp/decode/verify/record_gdn.cpp
+index 1ddd6737a9..c889d939bb 100644
+--- a/src/models/qwen4exp/decode/verify/record_gdn.cpp
++++ b/src/models/qwen4exp/decode/verify/record_gdn.cpp
+@@ -7,6 +7,7 @@
+ #include "basalt/kernels/native_mmvq.hpp"
+ #include "basalt/kernels/pdl.hpp"
+ #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
++#include <cstdlib>
+ 
+ namespace basalt::core {
+ using namespace verify_detail;
+@@ -73,8 +74,11 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8,
+             dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
+             dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
+         }
++        // every segment a chain (batch_execution: tree_parent null): the kernels without the tree code (basalt-volta;
++        // BASALT_VOLTA_GDN_TREES=1 keeps the tree-capable ones for an A/B)
++        static const bool seg_trees = [] { const char* e = std::getenv("BASALT_VOLTA_GDN_TREES"); return e != nullptr && e[0] == '1'; }();
+         dec_gdn_rec_seg_split(ra, v_.segf_, (size_t) gi * gdn_floats, std::min(n, v_.segf_cap_), std::min(n, kVerifySegMaxT), n, cs, nullptr, 0, 0,
+-                              v_.gab_);
++                              v_.gab_, seg_trees);
+         out_proj();
+         return true;
+     }

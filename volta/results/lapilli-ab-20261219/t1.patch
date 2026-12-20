@@ -1,0 +1,367 @@
+diff --git a/include/volta/weight_load.cuh b/include/volta/weight_load.cuh
+new file mode 100644
+index 0000000000..c93c555317
+--- /dev/null
++++ b/include/volta/weight_load.cuh
+@@ -0,0 +1,35 @@
++#pragma once
++// basalt-volta: weight loads with the cache-streaming hint (ld.global.cs).
++//
++// Ported from Lapilli, an independent V100 port of Basalt (https://github.com/chris83-dev/lapilli-v100,
++// include/basalt/kernels/weight_load.cuh, commit bceeb25f).  MIT License: Copyright (c) 2026 Jesús Gulfo, Copyright (c)
++// 2026 the Lapilli contributors (the V100 port).  Lapilli and basalt-volta both derive from upstream Basalt (MIT,
++// Copyright (c) 2026 Jesús Gulfo); see LICENSE.
++//
++// Lapilli's reasoning (docs/v100.md, "A kernel's code has a price"): a decode window is hundreds of small kernels between
++// the large products, and the megabytes of weights a product reads stream through the V100's 6 MB of L2 and push out what
++// the next kernels need, their code first.  Weights read once a window, loaded with the streaming hint, are the first
++// lines to leave L2.  The loaded bits are the same.  Wide (16-byte) loads only; data a kernel reads again keeps plain loads.
++//
++// ldw<CS>: CS = true the streaming load, false the read-only path's (__ldg, the previous code).  Kernels take CS as a
++// template argument and launchers pick the instance with ldcs_on(): BASALT_VOLTA_LDCS=0 selects the plain loads (A/B).
++#include <cstdlib>
++
++namespace volta {
++
++template <bool CS, class T>
++__device__ __forceinline__ T ldw(const T* p) {
++    if constexpr (CS) return __ldcs(p);
++    else return __ldg(p);
++}
++
++// host: the streaming hint on (default) unless BASALT_VOLTA_LDCS=0
++inline bool ldcs_on() {
++    static const bool on = [] {
++        const char* e = std::getenv("BASALT_VOLTA_LDCS");
++        return !(e != nullptr && e[0] == '0');
++    }();
++    return on;
++}
++
++}  // namespace volta
+diff --git a/src/kernels/cuda/moe_tile.cu b/src/kernels/cuda/moe_tile.cu
+index 5ae419285b..d6279162cb 100644
+--- a/src/kernels/cuda/moe_tile.cu
++++ b/src/kernels/cuda/moe_tile.cu
+@@ -9,6 +9,9 @@
+ #include "basalt/kernels/pdl.hpp"
+ #include "basalt/log.hpp"
+ #include "kernels/cuda/expert_tma.cuh"
++#ifdef BASALT_VOLTA
++#include "volta/weight_load.cuh"   // basalt-volta: streaming weight loads (from Lapilli, MIT)
++#endif
+ 
+ #include <cuda_bf16.h>
+ #include <cuda_fp16.h>
+@@ -571,10 +574,12 @@ struct Pieces {
+             so[k] = r * kWsRow + 16 * part;
+         }
+     }
++    // CS: with the streaming hint (volta/weight_load.cuh): an expert's rows are read once a window
++    template<bool CS>
+     __device__ __forceinline__ void load(const uint8_t* blob, int boff, int lane) {
+ #pragma unroll
+         for (int k = 0; k < 5; ++k)
+-            if (k < 4 || lane < 16) v[k] = __ldg(reinterpret_cast<const uint4*>(blob + go[k] + boff));
++            if (k < 4 || lane < 16) v[k] = ::volta::ldw<CS>(reinterpret_cast<const uint4*>(blob + go[k] + boff));
+     }
+     __device__ __forceinline__ void store(uint8_t* ws, int lane) const {
+ #pragma unroll
+@@ -630,7 +635,7 @@ constexpr int kGuCh = Cfg<true, 1>::CHB, kDnCh = Cfg<false, 1>::CHB;
+ 
+ // NT: the entries a pass (a tile of more takes several passes over its rows; the launcher picks NT >= the window's
+ // rows). GU: gate/up -> H (f16, SwiGLU, at xh_pos); else down -> out (fp32, out[dst][n_embd]).
+-template<bool GU, int NT>
++template<bool GU, int NT, bool CS>
+ __global__ void __launch_bounds__(Cfg<GU, NT>::THREADS, Cfg<GU, NT>::MINB)
+ expert_kernel(xt::Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X, uint16_t* __restrict__ H, float* __restrict__ out) {
+     using C = Cfg<GU, NT>;
+@@ -651,13 +656,13 @@ expert_kernel(xt::Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
+     pc.init(lane, [&](int r) {
+         return GU ? (uint32_t) ((cb + (r & 7)) * C::ROWB + (r >> 3) * L.up_off) : (uint32_t) (L.down_off + (cb + r) * C::ROWB);
+     });
+-    pc.load(blob, kb0 * 36, lane);
++    pc.load<CS>(blob, kb0 * 36, lane);
+     const int xo = kb0 * 64 + hb * 16 + 4 * q;   // the lane's values in its first block: xo .. xo + 3, + 8; sub-block h + 2: + 32
+     for (int t0 = 0; t0 < n; t0 += NT) {
+         const int m = min(NT, n - t0);
+         if (t0 > 0) {
+             __syncthreads();   // the last pass's rows and partials read
+-            pc.load(blob, kb0 * 36, lane);
++            pc.load<CS>(blob, kb0 * 36, lane);
+         }
+         if constexpr (GU)
+             Act<C::F32>::template stage<C::K>(smem, m, [&](int t) { return reinterpret_cast<const uint4*>(X + (size_t) P.tok[e0 + t0 + t] * C::K); });
+@@ -674,7 +679,7 @@ expert_kernel(xt::Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X,
+             __syncwarp();
+             pc.store(ws, lane);
+             __syncwarp();
+-            if (b + 1 < C::NBAT) pc.load(blob, (kb0 + 4 * (b + 1)) * 36, lane);
++            if (b + 1 < C::NBAT) pc.load<CS>(blob, (kb0 + 4 * (b + 1)) * 36, lane);
+ #pragma unroll
+             for (int jb = 0; jb < 4; ++jb) block_fma<NT, C::F32, C::K>(ws, ch, 8 + ch, jb, c, hb, smem, xo + (4 * b + jb) * 64, m, acc);
+         }
+@@ -722,12 +727,15 @@ template<bool GU, int NT>
+ void launch(unsigned items, xt::Plan P, const NativeExpertLayout& L, const uint16_t* X, uint16_t* H, float* out, cudaStream_t s) {
+     using C = Cfg<GU, NT>;
+     static bool prepped = false;
++    const bool cs = ::volta::ldcs_on();   // BASALT_VOLTA_LDCS=0: the plain weight loads
+     if (!prepped) {
+         prepped = true;
+-        cudaFuncSetAttribute(expert_kernel<GU, NT>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
+-        cudaFuncSetAttribute(expert_kernel<GU, NT>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
++        const auto k = cs ? expert_kernel<GU, NT, true> : expert_kernel<GU, NT, false>;
++        cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
++        cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+     }
+-    expert_kernel<GU, NT><<<items, C::THREADS, C::SMEM, s>>>(P, L, X, H, out);
++    if (cs) expert_kernel<GU, NT, true><<<items, C::THREADS, C::SMEM, s>>>(P, L, X, H, out);
++    else expert_kernel<GU, NT, false><<<items, C::THREADS, C::SMEM, s>>>(P, L, X, H, out);
+ }
+ // NT from a bound on a tile's entries (the window's rows: an expert takes a row once)
+ template<bool GU>
+diff --git a/src/models/qwen4exp/kernels/dense_sk.cu b/src/models/qwen4exp/kernels/dense_sk.cu
+index 4df7a7e1c7..b0af927a39 100644
+--- a/src/models/qwen4exp/kernels/dense_sk.cu
++++ b/src/models/qwen4exp/kernels/dense_sk.cu
+@@ -11,6 +11,7 @@
+ // at K = 2048, the pair kernel; 6 at K = 4096, the one-matrix kernel's 24 logical warps).
+ #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+ #include "volta/volta_compat.cuh"  // basalt-volta
++#include "volta/weight_load.cuh"   // basalt-volta: streaming weight loads (from Lapilli, MIT)
+ #include "basalt/kernels/native_mmvq.hpp"
+ #include "basalt/kernels/pdl.hpp"
+ #include "basalt/log.hpp"
+@@ -48,7 +49,7 @@ struct Chain {
+ };
+ static_assert(Chain<4>::K == 2048 && Chain<8>::K == 4096, "chain shapes");
+ 
+-template <int T, int CH>
++template <int T, int CH, bool CS>
+ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
+                                                                     const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
+                                                                     const uint8_t* __restrict__ x) {
+@@ -69,7 +70,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
+     if (g < n0 + n1) {
+         const uint8_t* wr = wm + (size_t) row * K + (size_t) lane * CH * 16;
+ #pragma unroll
+-        for (int i = 0; i < CH; ++i) wv[i] = __ldg(reinterpret_cast<const uint4*>(wr) + i);
++        for (int i = 0; i < CH; ++i) wv[i] = ::volta::ldw<CS>(reinterpret_cast<const uint4*>(wr) + i);
+     }
+     const float rscale = g < n0 + n1 ? __ldg(reinterpret_cast<const float*>(wm + (size_t) n_out * K) + row) : 0.0f;
+     pdl_wait();
+@@ -366,7 +367,7 @@ template <int CH>
+ struct SkvSmem {   // dense_skv_kernel's shared memory: within the 48 KB static limit
+     static constexpr int NB = Chain<CH>::NB, DS = NB + 16;
+ };
+-template <int T, int CH>
++template <int T, int CH, bool CS>
+ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_skv_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
+                                                                     const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
+                                                                     const uint8_t* __restrict__ x) {
+@@ -387,7 +388,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_skv_kernel(const uint8
+     if (g < n0 + n1) {
+         const uint8_t* wr = wm + (size_t) row * K + (size_t) lane * CH * 16;
+ #pragma unroll
+-        for (int i = 0; i < CH; ++i) wv[i] = __ldg(reinterpret_cast<const uint4*>(wr) + i);
++        for (int i = 0; i < CH; ++i) wv[i] = ::volta::ldw<CS>(reinterpret_cast<const uint4*>(wr) + i);
+     }
+     const float rscale = g < n0 + n1 ? __ldg(reinterpret_cast<const float*>(wm + (size_t) n_out * K) + row) : 0.0f;
+     float* y = second ? y1 : y0;
+@@ -461,7 +462,8 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_skv_kernel(const uint8
+ }
+ template <int T, int CH>
+ void launch_skv(const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
+-    dense_skv_kernel<T, CH><<<dim3((unsigned) ((n0 + n1) / kRowsPerCta)), dim3(kRowsPerCta * 32), 0, s>>>(
++    const auto k = ::volta::ldcs_on() ? dense_skv_kernel<T, CH, true> : dense_skv_kernel<T, CH, false>;
++    k<<<dim3((unsigned) ((n0 + n1) / kRowsPerCta)), dim3(kRowsPerCta * 32), 0, s>>>(
+         (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
+ }
+ #endif  // BASALT_VOLTA
+@@ -490,7 +492,7 @@ __device__ __forceinline__ int unit_off(int P, int i) { return P * 128 + ((i ^ (
+ #ifndef SKG_MINB
+ #define SKG_MINB(G) ((G) > 4 ? 1 : (G) == 4 ? 2 : 4)
+ #endif
+-template <int T, int G>
++template <int T, int G, bool CS>
+ __global__ void __launch_bounds__(128 * G, SKG_MINB(G)) dense_skg_kernel(const uint8_t* __restrict__ w0, float* __restrict__ y0, int n0,
+                                                                      const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1,
+                                                                      const uint8_t* __restrict__ x) {
+@@ -534,8 +536,8 @@ __global__ void __launch_bounds__(128 * G, SKG_MINB(G)) dense_skg_kernel(const u
+     if (wave < INF) {
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) {
+-            la[j] = __ldg(pe + 2 * j + odd);       // sector j of the even lane's piece
+-            lb[j] = __ldg(pe + 8 + 2 * j + odd);   // sector j of the odd lane's piece
++            la[j] = ::volta::ldw<CS>(pe + 2 * j + odd);       // sector j of the even lane's piece
++            lb[j] = ::volta::ldw<CS>(pe + 8 + 2 * j + odd);   // sector j of the odd lane's piece
+         }
+     } else {
+         // stage the window: the q8_1 rows as they are, then block b of token t -> its codes at its piece, its scale
+@@ -583,8 +585,8 @@ __global__ void __launch_bounds__(128 * G, SKG_MINB(G)) dense_skg_kernel(const u
+         pe += *reinterpret_cast<volatile int*>(skg_smem + T * TS);
+ #pragma unroll
+         for (int j = 0; j < 4; ++j) {
+-            la[j] = __ldg(pe + 2 * j + odd);
+-            lb[j] = __ldg(pe + 8 + 2 * j + odd);
++            la[j] = ::volta::ldw<CS>(pe + 2 * j + odd);
++            lb[j] = ::volta::ldw<CS>(pe + 8 + 2 * j + odd);
+         }
+     }
+     const float rscale = __ldg(reinterpret_cast<const float*>(wm + (size_t) n_out * K) + row);
+@@ -672,18 +674,24 @@ void launch_skg(const void* w0, float* y0, int n0, const void* w1, float* y1, in
+     int dev = 0;
+     (void) cudaGetDevice(&dev);
+     if (dev < 0 || dev >= kMaxDevices || !done[dev].load(std::memory_order_acquire)) {
+-        if (bytes > 48 * 1024) (void) cudaFuncSetAttribute(dense_skg_kernel<T, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
++        if (bytes > 48 * 1024) {
++            (void) cudaFuncSetAttribute(dense_skg_kernel<T, G, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
++            (void) cudaFuncSetAttribute(dense_skg_kernel<T, G, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
++        }
+         if (dev >= 0 && dev < kMaxDevices) done[dev].store(true, std::memory_order_release);
+     }
+     const int groups = (n0 + n1) / 4;
+-    dense_skg_kernel<T, G><<<dim3((unsigned) ((groups + G - 1) / G)), dim3(128 * G), (size_t) bytes, s>>>(
++    const auto k = ::volta::ldcs_on() ? dense_skg_kernel<T, G, true> : dense_skg_kernel<T, G, false>;
++    k<<<dim3((unsigned) ((groups + G - 1) / G)), dim3(128 * G), (size_t) bytes, s>>>(
+         (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
+ }
+ #endif  // BASALT_VOLTA
+ 
+ template <int T, int CH>
+ void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
+-    launch_pdl(dense_sk_kernel<T, CH>, dim3((unsigned) ((n0 + n1) / kRowsPerCta), (unsigned) tiles), dim3(kRowsPerCta * 32), (size_t) 0,
++    // the streaming hint only when one tile reads the rows (more tiles read them again)
++    const auto k = ::volta::ldcs_on() && tiles == 1 ? dense_sk_kernel<T, CH, true> : dense_sk_kernel<T, CH, false>;
++    launch_pdl(k, dim3((unsigned) ((n0 + n1) / kRowsPerCta), (unsigned) tiles), dim3(kRowsPerCta * 32), (size_t) 0,
+                s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
+ }
+ 
+diff --git a/src/models/qwen4exp/kernels/hc_fp8_mix.cu b/src/models/qwen4exp/kernels/hc_fp8_mix.cu
+index b8c8479d5f..0b325c7b3e 100644
+--- a/src/models/qwen4exp/kernels/hc_fp8_mix.cu
++++ b/src/models/qwen4exp/kernels/hc_fp8_mix.cu
+@@ -335,10 +335,14 @@ void launch_volta(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
+     float* values = s.partials;   // [m][R] the SiLU outputs
+     const auto run = [&]<int Tile>() {
+         const unsigned passes = (unsigned) std::min(div_up(m, Tile), hcv::kMaxPasses);
+-        hcv::down<Tile, hcv::kDownRows><<<dim3(G::kRank / hcv::kDownRows, passes), 512, 0, stream>>>(
++        // the weight codes with the streaming hint when one pass reads them (BASALT_VOLTA_LDCS=0: plain loads)
++        const bool cs = passes == 1 && ::volta::ldcs_on();
++        const auto dk = cs ? hcv::down<Tile, hcv::kDownRows, true> : hcv::down<Tile, hcv::kDownRows, false>;
++        const auto uk = cs ? hcv::up<Tile, hcv::kUpFeatures, true> : hcv::up<Tile, hcv::kUpFeatures, false>;
++        dk<<<dim3(G::kRank / hcv::kDownRows, passes), 512, 0, stream>>>(
+             s.codes, s.controls, r.down.codes, reinterpret_cast<const Bf*>(r.down.scales), values, r.inject_out, m);
+         FP8_TMA_CUDA_CHECK(cudaGetLastError());
+-        hcv::up<Tile, hcv::kUpFeatures><<<dim3(G::kWidth / hcv::kUpFeatures, passes), 256, 0, stream>>>(
++        uk<<<dim3(G::kWidth / hcv::kUpFeatures, passes), 256, 0, stream>>>(
+             values, r.up.codes, reinterpret_cast<const Bf*>(r.up.scales), s.normalized, r.mixed, m);
+         FP8_TMA_CUDA_CHECK(cudaGetLastError());
+     };
+diff --git a/src/models/qwen4exp/kernels/hc_fp8_mix_volta.cuh b/src/models/qwen4exp/kernels/hc_fp8_mix_volta.cuh
+index 7dcb9620c2..df74e9324f 100644
+--- a/src/models/qwen4exp/kernels/hc_fp8_mix_volta.cuh
++++ b/src/models/qwen4exp/kernels/hc_fp8_mix_volta.cuh
+@@ -15,6 +15,7 @@
+ #pragma once
+ 
+ #include "hc_fp8_mix_encoded.cuh"
++#include "volta/weight_load.cuh"   // basalt-volta: streaming weight loads (from Lapilli, MIT)
+ #include "hc_fp8_mix_io.cuh"
+ 
+ namespace basalt::kernels {
+@@ -220,7 +221,7 @@ __global__ __launch_bounds__(256) void combine(Inputs o, const Bf* weight, std::
+ 
+ // The down product and finish_small_down's reduction and SiLU (not its quantization: the up kernel's).  Warp `part`
+ // takes K segment `part`, 16 codes a lane, for the CTA's Rows rank rows; tokens Tile at a time.  values: [m][Rank].
+-template <int Tile, int Rows>
++template <int Tile, int Rows, bool CS>   // CS: the weight codes with the streaming hint (one pass reads them)
+ __global__ __launch_bounds__(512) void down(const std::uint8_t* __restrict__ codes, const float* controls,
+                                             const std::uint8_t* __restrict__ wcodes, const Bf* __restrict__ wscales,
+                                             float* values, float* inject_out, int m) {
+@@ -231,7 +232,7 @@ __global__ __launch_bounds__(512) void down(const std::uint8_t* __restrict__ cod
+     float w[Rows][16];   // value * 2^-120
+ #pragma unroll
+     for (int i = 0; i < Rows; ++i)
+-        decode16<false>(__ldg(reinterpret_cast<const uint4*>(wcodes + (std::size_t) (row0 + i) * K + part * kSegK + lane * 16)), w[i]);
++        decode16<false>(::volta::ldw<CS>(reinterpret_cast<const uint4*>(wcodes + (std::size_t) (row0 + i) * K + part * kSegK + lane * 16)), w[i]);
+     for (int t0 = blockIdx.y * Tile; t0 < m; t0 += gridDim.y * Tile) {
+         const int n = min(Tile, m - t0);
+         // the finishing threads' segment scales (or injection partials), before the products
+@@ -289,7 +290,7 @@ __global__ __launch_bounds__(512) void down(const std::uint8_t* __restrict__ cod
+ // The up product with A8UpEpilogue's gate and mix.  The CTA's 4F rows are stream r / F's feature f0 + r % F; half warp h
+ // takes rows h, h + 16, ..., 16 codes a lane.  Every CTA quantizes the window's rank vectors itself (finish_small_down's
+ // arithmetic: one E4M3 scale a token, max / 448), into shared memory with lane l's 16 values at float4 slots q * 16 + l.
+-template <int Tile, int F>
++template <int Tile, int F, bool CS>   // CS: as down's
+ __global__ __launch_bounds__(256, 2) void up(const float* values, const std::uint8_t* __restrict__ wcodes,
+                                                        const Bf* __restrict__ wscales, const Bf* z, float* mixed, int m) {
+     constexpr int R = G::kRank, H = G::kWidth, Rows = 4 * F, PerHalf = Rows / 16;
+@@ -309,7 +310,7 @@ __global__ __launch_bounds__(256, 2) void up(const float* values, const std::uin
+ #pragma unroll
+     for (int j = 0; j < PerHalf; ++j) {
+         const int r = half + 16 * j, prow = r / F * H + f0 + r % F;
+-        wq[j] = __ldg(reinterpret_cast<const uint4*>(wcodes + (std::size_t) prow * R + hl * 16));
++        wq[j] = ::volta::ldw<CS>(reinterpret_cast<const uint4*>(wcodes + (std::size_t) prow * R + hl * 16));
+     }
+     const float w_s = gater ? __bfloat162float(wscales[prow_p]) : 0.F;
+     // the slot of value tid: lane tid / 16's float4 (tid % 16) / 4, element tid % 4
+diff --git a/src/models/qwen4exp/kernels/i8p_head.cu b/src/models/qwen4exp/kernels/i8p_head.cu
+index 7edfc93483..feb15aeea5 100644
+--- a/src/models/qwen4exp/kernels/i8p_head.cu
++++ b/src/models/qwen4exp/kernels/i8p_head.cu
+@@ -4,6 +4,9 @@
+ // next row loaded while this one is computed.  The window's activations sit in shared memory per block half, so the
+ // lanes' 16-byte reads are contiguous.
+ #include "volta/volta_compat.cuh"  // basalt-volta
++#ifdef BASALT_VOLTA
++#include "volta/weight_load.cuh"   // basalt-volta: streaming weight loads (from Lapilli, MIT)
++#endif
+ #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
+ #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+ #include "basalt/kernels/i8p.cuh"
+@@ -100,7 +103,9 @@ __device__ __forceinline__ void row_sums(const i8p::Block (&b)[2], const int4 (&
+ // The exact pass.  Every row (k null or 0): one resident wave walks the rows (ids[i], or i), a warp a row, the next row
+ // loaded while this one is computed.  Otherwise a slice of rows per block: the (row, column) pairs whose upper edge in y
+ // reaches the column's threshold, a warp per listed row.
+-template <int NC>
++// IDCS (basalt-volta, after Lapilli's streaming weight loads, MIT): the rows of a list of ids (the draft head's token
++// subset) with the streaming hint too, as every row's are; read once a call
++template <int NC, bool IDCS = false>
+ __global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sw,
+                                                   const int8_t* x, const float* xs, float* __restrict__ y, int n_rows,
+                                                   int ld, const int32_t* ids, int per_block, const int* __restrict__ k,
+@@ -118,7 +123,7 @@ __global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict_
+         if (ids == nullptr && row0 < n_rows) load_row<true, true>(w + (size_t) row0 * i8p::kRowBytes, lane, cur);
+         pdl_wait();
+         if (ids != nullptr && row0 < n_rows)
+-            load_row<true, false>(w + (size_t) max(ids[row0], 0) * i8p::kRowBytes, lane, cur);
++            load_row<true, IDCS>(w + (size_t) max(ids[row0], 0) * i8p::kRowBytes, lane, cur);
+         load_x<NC>(x, sx);
+         if (tid < NC) sa[tid] = xs[tid];
+         __syncthreads();
+@@ -126,7 +131,7 @@ __global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict_
+             const int r = ids != nullptr ? max(ids[i], 0) : i;
+             if (i + stride < n_rows) {
+                 const int rn = ids != nullptr ? max(ids[i + stride], 0) : i + stride;
+-                if (ids != nullptr) load_row<true, false>(w + (size_t) rn * i8p::kRowBytes, lane, nxt);
++                if (ids != nullptr) load_row<true, IDCS>(w + (size_t) rn * i8p::kRowBytes, lane, nxt);
+                 else load_row<true, true>(w + (size_t) rn * i8p::kRowBytes, lane, nxt);
+             }
+             int s[NC];
+@@ -566,8 +571,13 @@ void launch(const uint8_t* w, const float* sw, Act x, float* y, int n_rows, int
+     if ((long long) grid * kListCap < n_rows) grid = (n_rows + kListCap - 1) / kListCap;
+     const int per_block = (n_rows + grid - 1) / grid;
+     grid = (n_rows + per_block - 1) / per_block;
+-    launch_pdl(i8p_rows_kernel<NC>, dim3((unsigned) grid), dim3(NT), 0, s, w, sw, x.codes, x.scales, y, n_rows, ld, ids,
+-               per_block, k, (const VScratch*) vs);
++#ifdef BASALT_VOLTA
++    const bool idcs = ids != nullptr && k == nullptr && ::volta::ldcs_on();   // BASALT_VOLTA_LDCS=0: the plain loads
++#else
++    const bool idcs = false;
++#endif
++    launch_pdl(idcs ? i8p_rows_kernel<NC, true> : i8p_rows_kernel<NC, false>, dim3((unsigned) grid), dim3(NT), 0, s, w, sw,
++               x.codes, x.scales, y, n_rows, ld, ids, per_block, k, (const VScratch*) vs);
+ }
+ 
+ void launch_cols(const uint8_t* w, const float* sw, Act x, float* y, int n_rows, int ld, const int32_t* ids, int ncols,

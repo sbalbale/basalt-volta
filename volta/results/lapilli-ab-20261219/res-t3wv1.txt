@@ -1,0 +1,47 @@
+== t3wv1 bin=/opt/basalt-volta/bin/basalt.lap 3dc92cd92903 env=[] extra=[--draft-vocab /opt/basalt-volta-lab/lap/wv.bin] suite=draft Sun Dec 20 02:26:06 UTC 2026
+ready after 2s
+{"p": "q1", "rep": 0, "wall": 2.19, "n": 338, "done": [{"acc": 74.0, "dl": 5.1, "n": 338, "tps": 182.3}], "timing": [{"win": 66, "T": 6.62, "tpw": 5.12, "msw": 28.1}], "tag": "t3wv1"}
+{"p": "q2", "rep": 0, "wall": 2.06, "n": 295, "done": [{"acc": 73.0, "dl": 4.7, "n": 295, "tps": 165.4}], "timing": [{"win": 1, "T": 1.0, "tpw": 1.0, "msw": 10.66}, {"win": 63, "T": 6.0, "tpw": 4.67, "msw": 28.31}], "tag": "t3wv1"}
+{"p": "q4t", "rep": 0, "wall": 1.83, "n": 260, "done": [{"acc": 81.0, "dl": 4.1, "n": 260, "tps": 167.6}], "timing": [{"win": 59, "T": 5.44, "tpw": 4.07, "msw": 24.33}, {"win": 5, "T": 5.2, "tpw": 4.0, "msw": 23.09}], "tag": "t3wv1"}
+{"p": "q5", "rep": 0, "wall": 0.53, "n": 39, "done": [{"acc": 92.0, "dl": 5.6, "n": 39, "tps": 186.0}], "timing": [{"win": 7, "T": 6.29, "tpw": 5.57, "msw": 29.96}], "tag": "t3wv1"}
+{"p": "essay", "rep": 0, "wall": 4.67, "n": 512, "done": [{"acc": 57.0, "dl": 1.9, "n": 512, "tps": 114.9}], "timing": [{"win": 1, "T": 1.0, "tpw": 1.0, "msw": 10.64}, {"win": 271, "T": 2.55, "tpw": 1.89, "msw": 16.44}], "tag": "t3wv1"}
+{"p": "code", "rep": 0, "wall": 3.76, "n": 512, "done": [{"acc": 70.0, "dl": 3.1, "n": 512, "tps": 145.9}], "timing": [{"win": 166, "T": 4.01, "tpw": 3.08, "msw": 21.14}], "tag": "t3wv1"}
+{"p": "fr", "rep": 0, "wall": 5.01, "n": 512, "done": [{"acc": 56.0, "dl": 1.6, "n": 512, "tps": 107.7}], "timing": [{"win": 314, "T": 2.12, "tpw": 1.63, "msw": 15.14}], "tag": "t3wv1"}
+{"p": "zh", "rep": 0, "wall": 4.84, "n": 512, "done": [{"acc": 58.0, "dl": 1.7, "n": 512, "tps": 109.9}], "timing": [{"win": 1, "T": 1.0, "tpw": 1.0, "msw": 11.06}, {"win": 307, "T": 2.16, "tpw": 1.66, "msw": 15.18}], "tag": "t3wv1"}
+{"p": "q1", "rep": 1, "wall": 2.21, "n": 377, "done": [{"acc": 84.0, "dl": 5.8, "n": 377, "tps": 199.3}], "timing": [{"win": 65, "T": 6.78, "tpw": 5.8, "msw": 29.1}], "tag": "t3wv1"}
+{"p": "q2", "rep": 1, "wall": 2.03, "n": 288, "done": [{"acc": 77.0, "dl": 4.8, "n": 288, "tps": 165.1}], "timing": [{"win": 60, "T": 5.95, "tpw": 4.8, "msw": 29.07}], "tag": "t3wv1"}
+{"p": "q4t", "rep": 1, "wall": 2.06, "n": 300, "done": [{"acc": 85.0, "dl": 3.9, "n": 300, "tps": 170.4}], "timing": [{"win": 1, "T": 1.0, "tpw": 1.0, "msw": 10.91}, {"win": 63, "T": 4.92, "tpw": 3.79, "msw": 22.99}, {"win": 1, "T": 1.0, "tpw": 1.0, "msw": 10.94}, {"win": 14, "T": 4.93, "tpw": 4.21, "msw": 22.3}], "tag": "t3wv1"}
+{"p": "q5", "rep": 1, "wall": 0.51, "n": 39, "done": [{"acc": 94.0, "dl": 6.5, "n": 39, "tps": 208.3}], "timing": [{"win": 6, "T": 6.83, "tpw": 6.5, "msw": 31.21}], "tag": "t3wv1"}
+{"p": "essay", "rep": 1, "wall": 4.64, "n": 512, "done": [{"acc": 57.0, "dl": 1.9, "n": 512, "tps": 115.0}], "timing": [{"win": 268, "T": 2.62, "tpw": 1.91, "msw": 16.62}], "tag": "t3wv1"}
+{"p": "code", "rep": 1, "wall": 3.63, "n": 512, "done": [{"acc": 69.0, "dl": 3.4, "n": 512, "tps": 152.2}], "timing": [{"win": 1, "T": 1.0, "tpw": 1.0, "msw": 10.85}, {"win": 150, "T": 4.49, "tpw": 3.41, "msw": 22.43}], "tag": "t3wv1"}
+Traceback (most recent call last):
+  File "/opt/basalt-volta-lab/lap/lapbench.py", line 66, in <module>
+    r = chat(c, 512, th, ex); time.sleep(0.3); rec(p=name, rep=rep, **r, **parse(new_lines()))
+  File "/opt/basalt-volta-lab/lap/lapbench.py", line 44, in chat
+    with urllib.request.urlopen(rq, timeout=1800) as f: d = json.load(f)
+         ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/urllib/request.py", line 189, in urlopen
+    return opener.open(url, data, timeout)
+           ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/urllib/request.py", line 489, in open
+    response = self._open(req, data)
+  File "/usr/lib/python3.13/urllib/request.py", line 506, in _open
+    result = self._call_chain(self.handle_open, protocol, protocol +
+                              '_open', req)
+  File "/usr/lib/python3.13/urllib/request.py", line 466, in _call_chain
+    result = func(*args)
+  File "/usr/lib/python3.13/urllib/request.py", line 1348, in http_open
+    return self.do_open(http.client.HTTPConnection, req)
+           ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/urllib/request.py", line 1323, in do_open
+    r = h.getresponse()
+  File "/usr/lib/python3.13/http/client.py", line 1450, in getresponse
+    response.begin()
+    ~~~~~~~~~~~~~~^^
+  File "/usr/lib/python3.13/http/client.py", line 336, in begin
+    version, status, reason = self._read_status()
+                              ~~~~~~~~~~~~~~~~~^^
+  File "/usr/lib/python3.13/http/client.py", line 305, in _read_status
+    raise RemoteDisconnected("Remote end closed connection without"
+                             " response")
+http.client.RemoteDisconnected: Remote end closed connection without response

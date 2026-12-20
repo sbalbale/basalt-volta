@@ -1,0 +1,72 @@
+== ab-ldcs0-1 bin=/opt/basalt-volta/bin/basalt.lap 3dc92cd92903 env=[BASALT_VOLTA_LDCS=0] extra=[] suite=greedy,decode,multi,draft Sun Dec 20 02:12:29 UTC 2026
+ready after 2s
+ZeroDivisionError: division by zero
+{"p": "essay", "rep": 0, "wall": 3.16, "n": 400, "done": [{"acc": 57.0, "dl": 1.8, "n": 400, "tps": 128.3}], "timing": [{"win": 219, "T": 2.46, "tpw": 1.83, "msw": 14.24}], "tag": "ab-ldcs0-1"}
+{"p": "essay", "rep": 1, "wall": 3.11, "n": 400, "done": [{"acc": 55.0, "dl": 1.9, "n": 400, "tps": 129.6}], "timing": [{"win": 216, "T": 2.55, "tpw": 1.85, "msw": 14.29}], "tag": "ab-ldcs0-1"}
+{"p": "multi2", "rep": 0, "agg": 165.0, "done": [{"acc": 57.0, "dl": 1.9, "n": 400, "tps": 91.7}, {"acc": 55.0, "dl": 1.8, "n": 400, "tps": 85.2}], "timing": [{"win": 1, "T": 1.0, "tpw": 1.0, "msw": 10.29}, {"win": 208, "T": 2.62, "tpw": 1.92, "msw": 20.98}, {"win": 217, "T": 2.54, "tpw": 1.84, "msw": 21.63}], "tag": "ab-ldcs0-1"}
+{"p": "multi2", "rep": 1, "agg": 184.5, "done": [{"acc": 59.0, "dl": 1.9, "n": 400, "tps": 94.3}, {"acc": 60.0, "dl": 1.9, "n": 400, "tps": 93.9}], "timing": [{"win": 1, "T": 1.0, "tpw": 1.0, "msw": 10.68}, {"win": 208, "T": 2.6, "tpw": 1.92, "msw": 20.39}, {"win": 212, "T": 2.48, "tpw": 1.88, "msw": 20.08}], "tag": "ab-ldcs0-1"}
+{"p": "q1", "rep": 0, "wall": 1.87, "n": 344, "done": [{"acc": 78.0, "dl": 5.3, "n": 344, "tps": 220.4}], "timing": [{"win": 1, "T": 1.0, "tpw": 1.0, "msw": 11.82}, {"win": 65, "T": 6.57, "tpw": 5.28, "msw": 24.01}], "tag": "ab-ldcs0-1"}
+{"p": "q2", "rep": 0, "wall": 1.84, "n": 295, "done": [{"acc": 77.0, "dl": 4.8, "n": 295, "tps": 188.1}], "timing": [{"win": 61, "T": 5.95, "tpw": 4.84, "msw": 25.71}], "tag": "ab-ldcs0-1"}
+{"p": "q4t", "rep": 0, "wall": 1.6, "n": 266, "done": [{"acc": 82.0, "dl": 4.4, "n": 266, "tps": 202.6}], "timing": [{"win": 55, "T": 5.6, "tpw": 4.36, "msw": 21.51}, {"win": 6, "T": 5.67, "tpw": 4.33, "msw": 21.62}], "tag": "ab-ldcs0-1"}
+{"p": "q5", "rep": 0, "wall": 0.52, "n": 39, "done": [{"acc": 97.0, "dl": 5.6, "n": 39, "tps": 211.0}], "timing": [{"win": 1, "T": 1.0, "tpw": 1.0, "msw": 10.76}, {"win": 7, "T": 5.86, "tpw": 5.43, "msw": 26.4}], "tag": "ab-ldcs0-1"}
+{"p": "essay", "rep": 0, "wall": 4.41, "n": 512, "done": [{"acc": 54.0, "dl": 1.8, "n": 512, "tps": 121.6}], "timing": [{"win": 284, "T": 2.51, "tpw": 1.8, "msw": 14.82}], "tag": "ab-ldcs0-1"}
+{"p": "code", "rep": 0, "wall": 3.6, "n": 512, "done": [{"acc": 64.0, "dl": 2.8, "n": 512, "tps": 153.4}], "timing": [{"win": 181, "T": 3.87, "tpw": 2.83, "msw": 18.44}], "tag": "ab-ldcs0-1"}
+{"p": "fr", "rep": 0, "wall": 4.81, "n": 512, "done": [{"acc": 52.0, "dl": 1.5, "n": 512, "tps": 112.9}], "timing": [{"win": 1, "T": 1.0, "tpw": 1.0, "msw": 11.94}, {"win": 332, "T": 2.03, "tpw": 1.54, "msw": 13.65}], "tag": "ab-ldcs0-1"}
+{"p": "zh", "rep": 0, "wall": 4.45, "n": 512, "done": [{"acc": 58.0, "dl": 1.8, "n": 512, "tps": 119.7}], "timing": [{"win": 292, "T": 2.29, "tpw": 1.75, "msw": 14.65}], "tag": "ab-ldcs0-1"}
+{"p": "q1", "rep": 1, "wall": 1.77, "n": 303, "done": [{"acc": 86.0, "dl": 5.8, "n": 303, "tps": 210.6}], "timing": [{"win": 52, "T": 6.65, "tpw": 5.83, "msw": 27.67}], "tag": "ab-ldcs0-1"}
+{"p": "q2", "rep": 1, "wall": 1.61, "n": 228, "done": [{"acc": 79.0, "dl": 5.0, "n": 228, "tps": 176.4}], "timing": [{"win": 1, "T": 1.0, "tpw": 1.0, "msw": 11.11}, {"win": 46, "T": 6.09, "tpw": 4.93, "msw": 28.1}], "tag": "ab-ldcs0-1"}
+{"p": "q4t", "rep": 1, "wall": 1.48, "n": 236, "done": [{"acc": 75.0, "dl": 4.1, "n": 236, "tps": 195.4}], "timing": [{"win": 57, "T": 5.28, "tpw": 4.14, "msw": 21.18}], "tag": "ab-ldcs0-1"}
+{"p": "q5", "rep": 1, "wall": 0.47, "n": 39, "done": [{"acc": 94.0, "dl": 6.5, "n": 39, "tps": 240.1}], "timing": [{"win": 6, "T": 6.83, "tpw": 6.5, "msw": 27.07}], "tag": "ab-ldcs0-1"}
+{"p": "essay", "rep": 1, "wall": 4.28, "n": 512, "done": [{"acc": 56.0, "dl": 1.9, "n": 512, "tps": 125.6}], "timing": [{"win": 1, "T": 1.0, "tpw": 1.0, "msw": 10.69}, {"win": 273, "T": 2.56, "tpw": 1.87, "msw": 14.93}], "tag": "ab-ldcs0-1"}
+{"p": "code", "rep": 1, "wall": 3.33, "n": 512, "done": [{"acc": 70.0, "dl": 3.2, "n": 512, "tps": 166.8}], "timing": [{"win": 160, "T": 4.19, "tpw": 3.2, "msw": 19.18}], "tag": "ab-ldcs0-1"}
+{"p": "fr", "rep": 1, "wall": 4.75, "n": 512, "done": [{"acc": 51.0, "dl": 1.6, "n": 512, "tps": 113.3}], "timing": [{"win": 330, "T": 2.09, "tpw": 1.55, "msw": 13.69}], "tag": "ab-ldcs0-1"}
+{"p": "zh", "rep": 1, "wall": 4.67, "n": 512, "done": [{"acc": 55.0, "dl": 1.6, "n": 512, "tps": 114.0}], "timing": [{"win": 1, "T": 1.0, "tpw": 1.0, "msw": 11.38}, {"win": 318, "T": 2.12, "tpw": 1.61, "msw": 14.12}], "tag": "ab-ldcs0-1"}
+s1 done  pp=35/0c 0.1s  tg=125 140.6t/s acc=62% dl=2.1  ttft=0.1s  end=stop  hit=97.9%  pcie=0.0%
+s2 done  pp=35/0c 0.2s  tg=200 168.2t/s acc=78% dl=4.7  ttft=0.2s  end=length  hit=86.6%  pcie=0.0%
+s3 done  pp=37/0c 0.2s  tg=200 122.8t/s acc=54% dl=1.9  ttft=0.2s  end=length  hit=95.2%  pcie=0.0%
+s1 done  pp=38/0c 0.1s  tg=121 118.0t/s acc=49% dl=1.7  ttft=0.2s  end=stop  hit=96.0%  pcie=0.0%
+s2 done  pp=36/0c 0.1s  tg=200 157.8t/s acc=65% dl=2.7  ttft=0.1s  end=length  hit=96.4%  pcie=0.0%
+s1 done  pp=34/0c 0.1s  tg=20 106.4t/s acc=77% dl=1.5  ttft=0.1s  end=stop  hit=92.7%  pcie=0.0%
+s1 done  pp=54/0c 0.2s  tg=148 204.5t/s acc=76% dl=4.5  ttft=0.2s  end=stop  hit=95.1%  pcie=0.0%
+s2 done  pp=36/0c 0.1s  tg=183 134.6t/s acc=59% dl=2.0  ttft=0.1s  end=stop  hit=97.2%  pcie=0.0%
+s3 done  pp=52/0c 0.2s  tg=200 159.6t/s acc=74% dl=3.7  ttft=0.2s  end=length  hit=88.7%  pcie=0.0%
+s1 done  pp=35/0c 0.1s  tg=200 167.2t/s acc=69% dl=2.9  ttft=0.1s  end=length  hit=96.3%  pcie=0.0%
+s2 done  pp=41/0c 0.1s  tg=59 209.6t/s acc=88% dl=4.5  ttft=0.1s  end=stop  hit=90.8%  pcie=0.0%
+s1 done  pp=45/0c 0.2s  tg=83 219.5t/s acc=88% dl=5.2  ttft=0.2s  end=stop  hit=91.7%  pcie=0.0%
+s1 done  pp=33/0c 0.1s  tg=121 153.5t/s acc=59% dl=2.6  ttft=0.1s  end=stop  hit=97.3%  pcie=0.0%
+s2 done  pp=35/0c 0.1s  tg=200 149.8t/s acc=62% dl=2.5  ttft=0.1s  end=length  hit=96.4%  pcie=0.0%
+s3 done  pp=41/0c 0.2s  tg=200 169.0t/s acc=75% dl=3.4  ttft=0.2s  end=length  hit=91.9%  pcie=0.0%
+s1 done  pp=36/0c 0.1s  tg=200 169.4t/s acc=68% dl=3.0  ttft=0.1s  end=length  hit=97.0%  pcie=0.0%
+s2 done  pp=35/0c 0.1s  tg=200 138.6t/s acc=57% dl=2.3  ttft=0.1s  end=length  hit=96.1%  pcie=0.0%
+s3 done  pp=40/0c 0.1s  tg=200 184.2t/s acc=73% dl=3.8  ttft=0.2s  end=length  hit=93.9%  pcie=0.0%
+s1 done  pp=34/0c 0.1s  tg=113 121.4t/s acc=54% dl=1.8  ttft=0.1s  end=stop  hit=96.1%  pcie=0.0%
+s2 done  pp=33/0c 0.1s  tg=200 174.9t/s acc=74% dl=3.3  ttft=0.1s  end=length  hit=95.2%  pcie=0.0%
+s1 done  pp=24/0c 0.1s  tg=7 163.2t/s acc=80% dl=2.3  ttft=0.1s  end=stop  hit=94.8%  pcie=0.0%
+s1 done  pp=48/0c 0.2s  tg=128 127.7t/s acc=52% dl=2.0  ttft=0.2s  end=length  hit=95.9%  pcie=0.0%
+s2 done  pp=48/43c 0.0s  tg=400 128.3t/s acc=57% dl=1.8  ttft=0.0s  end=length  hit=98.4%  pcie=0.0%
+s3 done  pp=48/47c 0.0s  tg=400 129.6t/s acc=55% dl=1.9  ttft=0.0s  end=length  hit=99.4%  pcie=0.0%
+s1 done  pp=24/0c 0.1s  tg=7 132.3t/s acc=50% dl=2.3  ttft=0.1s  end=stop  hit=80.7%  pcie=0.0%
+s2 done  pp=48/47c 0.0s  tg=128 137.9t/s acc=60% dl=2.0  ttft=0.0s  end=length  hit=99.8%  pcie=0.0%
+s1 done  pp=52/0c 0.2s  tg=400 91.7t/s acc=57% dl=1.9  ttft=0.3s  end=length  hit=99.2%  pcie=0.0%
+s3 done  pp=52/0c 0.2s  tg=400 85.2t/s acc=55% dl=1.8  ttft=0.4s  end=length  hit=99.2%  pcie=0.0%
+s2 done  pp=52/47c 0.0s  tg=400 94.3t/s acc=59% dl=1.9  ttft=0.1s  end=length  hit=99.5%  pcie=0.0%
+s1 done  pp=52/47c 0.0s  tg=400 93.9t/s acc=60% dl=1.9  ttft=0.1s  end=length  hit=99.5%  pcie=0.0%
+s1 done  pp=24/0c 0.1s  tg=7 148.3t/s acc=100% dl=2.3  ttft=0.1s  end=stop  hit=82.2%  pcie=0.0%
+s2 done  pp=48/0c 0.2s  tg=128 126.2t/s acc=57% dl=1.8  ttft=0.2s  end=length  hit=99.5%  pcie=0.0%
+s1 done  pp=174/0c 0.3s  tg=344 220.4t/s acc=78% dl=5.3  ttft=0.3s  end=stop  hit=95.1%  pcie=0.0%
+s3 done  pp=102/0c 0.3s  tg=295 188.1t/s acc=77% dl=4.8  ttft=0.3s  end=stop  hit=89.4%  pcie=0.0%
+s2 done  pp=122/0c 0.3s  tg=266 202.6t/s acc=82% dl=4.4  ttft=0.3s  end=stop  hit=96.6%  pcie=0.0%
+s1 done  pp=197/0c 0.3s  tg=39 211.0t/s acc=97% dl=5.6  ttft=0.3s  end=stop  hit=86.1%  pcie=0.0%
+s3 done  pp=48/0c 0.2s  tg=512 121.6t/s acc=54% dl=1.8  ttft=0.2s  end=length  hit=96.6%  pcie=0.0%
+s2 done  pp=59/0c 0.3s  tg=512 153.4t/s acc=64% dl=2.8  ttft=0.3s  end=length  hit=94.4%  pcie=0.0%
+s1 done  pp=58/0c 0.3s  tg=512 112.9t/s acc=52% dl=1.5  ttft=0.3s  end=length  hit=97.2%  pcie=0.0%
+s3 done  pp=43/0c 0.2s  tg=512 119.7t/s acc=58% dl=1.8  ttft=0.2s  end=length  hit=97.8%  pcie=0.0%
+s2 done  pp=174/0c 0.3s  tg=303 210.6t/s acc=86% dl=5.8  ttft=0.3s  end=stop  hit=91.1%  pcie=0.0%
+s1 done  pp=102/0c 0.3s  tg=228 176.4t/s acc=79% dl=5.0  ttft=0.3s  end=stop  hit=85.7%  pcie=0.0%
+s3 done  pp=122/0c 0.3s  tg=236 195.4t/s acc=75% dl=4.1  ttft=0.3s  end=stop  hit=94.3%  pcie=0.0%
+s2 done  pp=197/0c 0.3s  tg=39 240.1t/s acc=94% dl=6.5  ttft=0.3s  end=stop  hit=87.9%  pcie=0.0%
+s1 done  pp=48/0c 0.2s  tg=512 125.6t/s acc=56% dl=1.9  ttft=0.2s  end=length  hit=96.6%  pcie=0.0%
+s3 done  pp=59/0c 0.3s  tg=512 166.8t/s acc=70% dl=3.2  ttft=0.3s  end=length  hit=94.6%  pcie=0.0%
+s2 done  pp=58/0c 0.2s  tg=512 113.3t/s acc=51% dl=1.6  ttft=0.2s  end=length  hit=97.4%  pcie=0.0%
+s1 done  pp=43/0c 0.2s  tg=512 114.0t/s acc=55% dl=1.6  ttft=0.2s  end=length  hit=98.2%  pcie=0.0%
+DONE 02:14:21

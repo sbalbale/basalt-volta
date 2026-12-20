@@ -1,0 +1,48 @@
+rec_split T=1: BITWISE_EQUAL (0 bytes differ)
+rec_split T=1: trees 7.97 us, chain 7.75 us (-2.7%)
+rec_split T=2: BITWISE_EQUAL (0 bytes differ)
+rec_split T=2: trees 9.23 us, chain 9.02 us (-2.3%)
+rec_split T=3: BITWISE_EQUAL (0 bytes differ)
+rec_split T=3: trees 10.92 us, chain 11.47 us (5.0%)
+rec_split T=4: BITWISE_EQUAL (0 bytes differ)
+rec_split T=4: trees 12.27 us, chain 12.37 us (0.9%)
+rec_split T=5: BITWISE_EQUAL (0 bytes differ)
+rec_split T=5: trees 15.61 us, chain 13.91 us (-10.9%)
+rec_split T=6: BITWISE_EQUAL (0 bytes differ)
+rec_split T=6: trees 16.89 us, chain 15.38 us (-8.9%)
+rec_split T=7: BITWISE_EQUAL (0 bytes differ)
+rec_split T=7: trees 18.36 us, chain 16.72 us (-8.9%)
+rec_split T=8: BITWISE_EQUAL (0 bytes differ)
+rec_split T=8: trees 19.09 us, chain 17.80 us (-6.7%)
+seg 1+1 T=2: BITWISE_EQUAL (0 bytes differ)
+seg 1+1: trees 9.02 us, chain 9.00 us (-0.2%)  [conv+rec]
+seg 1+1 T=2: BITWISE_EQUAL (0 bytes differ)
+seg 1+1: trees 9.05 us, chain 9.31 us (2.9%)  [conv+rec]
+seg 2+2 T=4: BITWISE_EQUAL (0 bytes differ)
+seg 2+2: trees 10.84 us, chain 10.69 us (-1.4%)  [conv+rec]
+seg 2+1 T=3: BITWISE_EQUAL (0 bytes differ)
+seg 2+1: trees 10.26 us, chain 10.07 us (-1.9%)  [conv+rec]
+seg 3+3 T=6: BITWISE_EQUAL (0 bytes differ)
+seg 3+3: trees 13.69 us, chain 13.40 us (-2.1%)  [conv+rec]
+seg 3+1 T=4: BITWISE_EQUAL (0 bytes differ)
+seg 3+1: trees 11.80 us, chain 11.67 us (-1.2%)  [conv+rec]
+seg 4+4 T=8: BITWISE_EQUAL (0 bytes differ)
+seg 4+4: trees 15.50 us, chain 15.08 us (-2.7%)  [conv+rec]
+seg 4+1 T=5: BITWISE_EQUAL (0 bytes differ)
+seg 4+1: trees 12.71 us, chain 12.28 us (-3.4%)  [conv+rec]
+seg 5+5 T=10: BITWISE_EQUAL (0 bytes differ)
+seg 5+5: trees 17.77 us, chain 17.46 us (-1.8%)  [conv+rec]
+seg 5+1 T=6: BITWISE_EQUAL (0 bytes differ)
+seg 5+1: trees 14.28 us, chain 14.12 us (-1.1%)  [conv+rec]
+seg 6+6 T=12: BITWISE_EQUAL (0 bytes differ)
+seg 6+6: trees 20.17 us, chain 19.80 us (-1.8%)  [conv+rec]
+seg 6+1 T=7: BITWISE_EQUAL (0 bytes differ)
+seg 6+1: trees 16.19 us, chain 15.69 us (-3.0%)  [conv+rec]
+seg 7+7 T=14: BITWISE_EQUAL (0 bytes differ)
+seg 7+7: trees 22.42 us, chain 21.77 us (-2.9%)  [conv+rec]
+seg 7+1 T=8: BITWISE_EQUAL (0 bytes differ)
+seg 7+1: trees 17.51 us, chain 16.95 us (-3.2%)  [conv+rec]
+seg 8+8 T=16: BITWISE_EQUAL (0 bytes differ)
+seg 8+8: trees 24.12 us, chain 23.70 us (-1.7%)  [conv+rec]
+seg 8+1 T=9: BITWISE_EQUAL (0 bytes differ)
+seg 8+1: trees 18.33 us, chain 17.75 us (-3.1%)  [conv+rec]
