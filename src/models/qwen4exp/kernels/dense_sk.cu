@@ -825,4 +825,37 @@ void dense_sk(const void* w0, float* y0, int n_out0, const void* w1, float* y1, 
     }
 }
 
+// Test hook for tests/models/qwen4exp/kernels/dense_sk_parity.cpp (declared there, not in the header; no caller in the
+// engine): the generic tile path alone, whatever launch_ch picks - dense_sk_kernel<8> over ncols / 8 tiles of eight
+// (blockIdx.y), then one launch of the remaining 1..7 columns.  Every dispatch of dense_sk must match it bit for bit.
+namespace {
+template <int CH>
+void launch_sk_reference(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
+    constexpr int NB = Chain<CH>::NB;
+    const int full = ncols / 8, rest = ncols % 8;
+    if (full > 0) launch_sk<8, CH>(full, w0, y0, n0, w1, y1, n1, x, s);
+    if (rest == 0) return;
+    const size_t c0 = (size_t) full * 8;
+    const void* xr = (const uint8_t*) x + c0 * NB * kQ81B;
+    float* y0r = y0 + c0 * n0;
+    float* y1r = y1 != nullptr ? y1 + c0 * n1 : nullptr;
+    switch (rest) {
+        case 1: launch_sk<1, CH>(1, w0, y0r, n0, w1, y1r, n1, xr, s); break;
+        case 2: launch_sk<2, CH>(1, w0, y0r, n0, w1, y1r, n1, xr, s); break;
+        case 3: launch_sk<3, CH>(1, w0, y0r, n0, w1, y1r, n1, xr, s); break;
+        case 4: launch_sk<4, CH>(1, w0, y0r, n0, w1, y1r, n1, xr, s); break;
+        case 5: launch_sk<5, CH>(1, w0, y0r, n0, w1, y1r, n1, xr, s); break;
+        case 6: launch_sk<6, CH>(1, w0, y0r, n0, w1, y1r, n1, xr, s); break;
+        default: launch_sk<7, CH>(1, w0, y0r, n0, w1, y1r, n1, xr, s); break;
+    }
+}
+}  // namespace
+
+void dense_sk_reference(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in,
+                        int ncols, void* stream) {
+    const auto s = (cudaStream_t) stream;
+    if (n_in == 2048) launch_sk_reference<4>(ncols, w0, y0, n_out0, w1, y1, w1 ? n_out1 : 0, x_q8_1, s);
+    else launch_sk_reference<8>(ncols, w0, y0, n_out0, w1, y1, w1 ? n_out1 : 0, x_q8_1, s);
+}
+
 }  // namespace basalt::kernels

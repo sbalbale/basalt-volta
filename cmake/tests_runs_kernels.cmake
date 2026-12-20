@@ -416,6 +416,13 @@ target_include_directories(dense_tc_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(dense_tc_parity PRIVATE model_qwen4exp_kernels ggml_quants ${_gpu_runtime_target})
 basalt_gpu_test(NAME dense_tc_parity COMMAND dense_tc_parity)
 set_tests_properties(dense_tc_parity PROPERTIES SKIP_RETURN_CODE 77)
+# dense_sk (int8-row windows of any width) against its generic dense_sk_kernel tiles, bitwise, per dispatch path
+# (default env, then BASALT_VOLTA_DSK_MMA=1 in a re-run of itself; --bench times both)
+add_executable(dense_sk_parity tests/models/qwen4exp/kernels/dense_sk_parity.cpp)
+target_include_directories(dense_sk_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(dense_sk_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME dense_sk_parity COMMAND dense_sk_parity)
+set_tests_properties(dense_sk_parity PROPERTIES SKIP_RETURN_CODE 77)
 # the DEC_COMMIT launches against the commit graph's per-layer calls, bitwise (synthetic, GPU; --bench)
 add_executable(dec_commit_parity
     tests/models/qwen4exp/kernels/dec_commit_parity.cpp
