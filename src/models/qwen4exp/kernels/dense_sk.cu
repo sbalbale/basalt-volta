@@ -379,6 +379,8 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_skv_kernel(const uint8
     __shared__ __align__(16) float dsc[T][DS];
     __shared__ __align__(16) float dts[kRowsPerCta][TP][DS];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    // blockIdx.y: the window's tile of T columns, as in dense_sk_kernel (a column's bits do not depend on its tile)
+    x += (size_t) blockIdx.y * T * NB * kQ81B;
     const int g = blockIdx.x * kRowsPerCta + warp;
     const bool second = g >= n0;
     const int row = second ? g - n0 : g, n_out = second ? n1 : n0;
@@ -390,7 +392,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_skv_kernel(const uint8
         for (int i = 0; i < CH; ++i) wv[i] = __ldg(reinterpret_cast<const uint4*>(wr) + i);
     }
     const float rscale = g < n0 + n1 ? __ldg(reinterpret_cast<const float*>(wm + (size_t) n_out * K) + row) : 0.0f;
-    float* y = second ? y1 : y0;
+    float* y = (second ? y1 : y0) + (size_t) blockIdx.y * T * n_out;
     for (int u = tid; u < T * NB; u += kRowsPerCta * 32) {
         const int t = u / NB, b = u - t * NB;
         const uint8_t* blk = x + ((size_t) t * NB + b) * kQ81B;
@@ -460,8 +462,8 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_skv_kernel(const uint8
     }
 }
 template <int T, int CH>
-void launch_skv(const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
-    dense_skv_kernel<T, CH><<<dim3((unsigned) ((n0 + n1) / kRowsPerCta)), dim3(kRowsPerCta * 32), 0, s>>>(
+void launch_skv(const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s, int tiles = 1) {
+    dense_skv_kernel<T, CH><<<dim3((unsigned) ((n0 + n1) / kRowsPerCta), (unsigned) tiles), dim3(kRowsPerCta * 32), 0, s>>>(
         (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
 }
 #endif  // BASALT_VOLTA
@@ -497,6 +499,9 @@ __global__ void __launch_bounds__(128 * G, SKG_MINB(G)) dense_skg_kernel(const u
     static_assert(T >= 1 && T <= 8 && G >= 1 && G <= 8, "a tile of one to eight columns");
     constexpr int K = 4096, NT = 128 * G, TS = skg::kTS;
     extern __shared__ __align__(16) uint8_t skg_smem[];
+    // blockIdx.y: the window's tile of T columns, as in dense_sk_kernel (a token's q8_1 row is TS bytes: the tile's
+    // rows keep x's 16-byte alignment)
+    x += (size_t) blockIdx.y * T * TS;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int grp = warp >> 2, role = warp & 3;
     const int pp = lane >> 2, r = lane & 3, s = pp >> 2, h = pp & 3;
@@ -655,7 +660,7 @@ __global__ void __launch_bounds__(128 * G, SKG_MINB(G)) dense_skg_kernel(const u
             for (int qq = 1; qq < 6; ++qq) v += pw[qq * 4 + hb];
             hv[hb] = v;
         }
-        float* y = second ? y1 : y0;
+        float* y = (second ? y1 : y0) + (size_t) blockIdx.y * T * n_out;
         y[(size_t) t * n_out + row] = __fmul_rn((hv[0] + hv[1]) + (hv[2] + hv[3]), rscale);
     }
 }
@@ -663,7 +668,7 @@ __global__ void __launch_bounds__(128 * G, SKG_MINB(G)) dense_skg_kernel(const u
 #define SKG_G(T) 7
 #endif
 template <int T>
-void launch_skg(const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
+void launch_skg(const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s, int tiles = 1) {
     constexpr int G = SKG_G(T);
     constexpr int bytes = T * skg::kTS + 16 + G * 4 * T * 24 * 4;
     static_assert(bytes <= 96 * 1024, "the window and the chains' sums fit a CTA's shared memory");
@@ -676,7 +681,7 @@ void launch_skg(const void* w0, float* y0, int n0, const void* w1, float* y1, in
         if (dev >= 0 && dev < kMaxDevices) done[dev].store(true, std::memory_order_release);
     }
     const int groups = (n0 + n1) / 4;
-    dense_skg_kernel<T, G><<<dim3((unsigned) ((groups + G - 1) / G)), dim3(128 * G), (size_t) bytes, s>>>(
+    dense_skg_kernel<T, G><<<dim3((unsigned) ((groups + G - 1) / G), (unsigned) tiles), dim3(128 * G), (size_t) bytes, s>>>(
         (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
 }
 #endif  // BASALT_VOLTA
@@ -695,8 +700,18 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
     // columns (its weights read in more CTAs).  The tile shapes are the fastest measured on the RTX 5090 at each width.
     const int rows = n0 + n1;
     const bool by128 = n0 % 128 == 0 && n1 % 128 == 0;
+#ifdef BASALT_VOLTA
+    // basalt-volta: sm_70 has no m16n8k32 / ldmatrix / cp.async, so dense_sk_mma_kernel runs on volta_compat's warp-shuffle
+    // emulation there.  Verify windows of up to kVoltaTileMax columns (2 and 3 streams with MTP: 9 .. 24) take the tiles
+    // of eight below in dense_skv_kernel / dense_skg_kernel instead, the same bits.  BASALT_VOLTA_DSK_MMA=1: the MMA form.
+    static const bool volta_mma = [] { const char* e = std::getenv("BASALT_VOLTA_DSK_MMA"); return e && std::atoi(e) != 0; }();
+    constexpr int kVoltaTileMax = 32;
+    const bool mma_ok = volta_mma || ncols > kVoltaTileMax;
+#else
+    constexpr bool mma_ok = true;
+#endif
     // The MMA path copies q8_1 blocks with cp16z. The smaller tiles need only four-byte alignment.
-    if (ncols > kMmaWideFrom && ((uintptr_t) x & 15) == 0 && n0 % 64 == 0 && n1 % 64 == 0 && (rows > 2048 || ncols > 32)) {
+    if (mma_ok && ncols > kMmaWideFrom &&((uintptr_t) x & 15) == 0 && n0 % 64 == 0 && n1 % 64 == 0 && (rows > 2048 || ncols > 32)) {
         if (rows >= 4096 && by128) {
             if (ncols <= 32) launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
             else launch_mma<CH, 128, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
@@ -733,6 +748,43 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
             case 7: launch_skg<7>(w0, y0, n0, w1, y1, n1, x, s); return;
             case 8: launch_skg<8>(w0, y0, n0, w1, y1, n1, x, s); return;
             default: break;
+        }
+    }
+    if (ncols > 8) {   // basalt-volta: wider windows in tiles of eight (blockIdx.y), then the last tile of fewer
+        const int full = ncols / 8, rest = ncols % 8;
+        const size_t c0 = (size_t) full * 8;
+        const void* xr = (const uint8_t*) x + c0 * NB * kQ81B;
+        float* y0r = y0 + c0 * n0;
+        float* y1r = y1 != nullptr ? y1 + c0 * n1 : nullptr;
+        if constexpr (CH == 4) {
+            launch_skv<8, CH>(w0, y0, n0, w1, y1, n1, x, s, full);
+            switch (rest) {
+                case 0: break;
+                case 1: launch_sk<1, CH>(1, w0, y0r, n0, w1, y1r, n1, xr, s); break;
+                case 2: launch_sk<2, CH>(1, w0, y0r, n0, w1, y1r, n1, xr, s); break;
+                case 3: launch_skv<3, CH>(w0, y0r, n0, w1, y1r, n1, xr, s); break;
+                case 4: launch_skv<4, CH>(w0, y0r, n0, w1, y1r, n1, xr, s); break;
+                case 5: launch_skv<5, CH>(w0, y0r, n0, w1, y1r, n1, xr, s); break;
+                case 6: launch_skv<6, CH>(w0, y0r, n0, w1, y1r, n1, xr, s); break;
+                default: launch_skv<7, CH>(w0, y0r, n0, w1, y1r, n1, xr, s); break;
+            }
+            return;
+        }
+        if constexpr (CH == 8) {
+            if (rows >= 1024) {
+                launch_skg<8>(w0, y0, n0, w1, y1, n1, x, s, full);
+                switch (rest) {
+                    case 0: break;
+                    case 1: launch_skg<1>(w0, y0r, n0, w1, y1r, n1, xr, s); break;
+                    case 2: launch_skg<2>(w0, y0r, n0, w1, y1r, n1, xr, s); break;
+                    case 3: launch_skg<3>(w0, y0r, n0, w1, y1r, n1, xr, s); break;
+                    case 4: launch_skg<4>(w0, y0r, n0, w1, y1r, n1, xr, s); break;
+                    case 5: launch_skg<5>(w0, y0r, n0, w1, y1r, n1, xr, s); break;
+                    case 6: launch_skg<6>(w0, y0r, n0, w1, y1r, n1, xr, s); break;
+                    default: launch_skg<7>(w0, y0r, n0, w1, y1r, n1, xr, s); break;
+                }
+                return;
+            }
         }
     }
 #endif
