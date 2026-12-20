@@ -117,16 +117,39 @@ model: UD-Q4_K_XL GGUF, MTP, BF16 engram, `--kv k8v4`.
 
 Quality, 2026-12-19 (results in `volta/results/quality-*`):
 
-| Bench | Strata | Basalt NVFP4, 3x256k | Basalt UD-Q6_K_XL |
-|---|---|---|---|
-| MMLU-Pro, 500 questions | 87.2% | 87.2% (agree on 468; 16 right only on each side) | pending |
-| RULER 32k / 128k / 230k | 95.8 / 100 / 100% | pending | pending |
-| Next-token probe accuracy, 2,048 positions | 14.7% | 12.5% | pending |
-| Next-token probe, target in top-20 | 63.3% | 60.0% | pending |
+| Bench | Strata | Basalt NVFP4, 3x256k | Basalt UD-Q6_K_XL, 2x256k | Basalt UD-Q4_K_XL (control) |
+|---|---|---|---|---|
+| MMLU-Pro, 500 questions | 87.2% | 87.2% (agree on 468; 16 right only on each side) | 86.2% (within noise) | not run |
+| RULER 32k / 128k / 230k | 95.8 / 100 / 100% | 95.8 / 100 / 100% | not run | not run |
+| Next-token probe accuracy, 2,048 positions | 14.7% | 12.5% | 13.5% | 14.9% |
+| Next-token probe, target in top-20 | 63.3% | 60.0% | 61.6% | 61.7% |
 
-The next-token probe puts raw text inside a chat turn, which makes it sensitive to uncertain positions (151 of the
-disagreements differ only by a leading space). A Basalt pack built from Strata's exact UD-Q4_K_XL GGUF is the control:
-it separates the NVFP4 quant from the port.
+The UD-Q4_K_XL control is a Basalt pack converted with `--compat-bf16` from the exact GGUF Strata serves. It matches
+Strata on the next-token probe (14.9% vs 14.7%), so the port's numerics match and the NVFP4 probe gap (12.5%) comes from
+the quant, not the port. The probe puts raw text inside a chat turn, which makes it sensitive to uncertain positions (151
+of the NVFP4 disagreements differ only by a leading space); it is a coarse check, not a KLD measurement. For the quants
+themselves, published KLD against BF16 is about 0.07 for NVFP4 (upstream Basalt's
+[Qwen4 precision notes](docs/precision/qwen4-35b-a3b.md)) and 0.035-0.038 for UD-Q4_K_XL and 0.025 for UD-Q6_K_XL
+(Unsloth's Qwen4 model page).
+
+## Recommended configuration
+
+- NVFP4 pack, `--max-running 3 --max-context 262144 --kv int8 --drafter mtp` (the Serve command above). It matches Strata
+  on MMLU-Pro and RULER (table above).
+- The static expert profile that ships in `data/profiles/` (the default). Saved profiles (`--expert-profile-save`) are
+  not recommended: on Q6 the first request after a start hit worse, and on NVFP4 there was no gain.
+
+## Load test through a proxy
+
+NVFP4 pack, recommended configuration, requests sent through an OpenAI-compatible proxy in front of the server:
+
+| Load | Result |
+|---|---|
+| 1 / 2 / 3 / 4 / 6 concurrent 1,200-token answers | 121 / 175 / 198 / 177 / 192 tok/s total, 0 errors |
+| 3 prompts of ~85-93k tokens at once | prefilled at ~3,600 tok/s combined |
+| One 192k-token prompt | prefilled in 50 s, then decoded at 116 tok/s |
+| Mixed burst (long prompts plus short requests) | short requests answered in 0.2-1.1 s |
+| Peak RAM | 25 GB |
 
 ## Tried and dropped
 
@@ -140,11 +163,23 @@ it separates the NVFP4 quant from the port.
 | PCIe expert tier on by default | 2-6% slower warm; 230k gain unproven; next-layer prefetch negative |
 | Huge pages for the CPU pool | no measurable gain |
 | Faster RAM | the CPU pool is 8-10% of a decode window, so at most 1-3% end to end |
+| Streaming cache hint (`ld.global.cs`) on decode weight loads (from Lapilli) | +0.5% ms/window (16.05-16.09 vs 15.95-16.02), within noise |
+| Chain-only GDN recurrence kernels (from Lapilli) | -7 to -11% per call at T 5-8, but -0.3 to -0.4% end to end, within noise |
+| Whole-vocabulary MTP drafting (from Lapilli) | acceptance about the same; 5-12% fewer tok/s (code 164 to 149, q5 218 to 197) |
+| K-quant kernels for a UD-Q4_K_XL pack | stopped once the NVFP4 pack was chosen |
+
+Details of the Lapilli A/B runs: [docs/volta-lapilli-ab.md](docs/volta-lapilli-ab.md); patches and logs in
+`volta/results/lapilli-ab-20261219/`.
+
+## Related projects
+
+Other independent V100 projects: [Lapilli](https://github.com/chris83-dev/lapilli-v100) and
+[llama.cpp-v100](https://github.com/1115714829/llama.cpp-v100).
 
 ## Repo layout added by the fork
 
 - `docs/volta-research.md`, `docs/volta-smoke.md`, `docs/volta-decode-plan.txt`, `docs/volta-compat-results.txt`: research
-  notes, the first smoke test, the decode port plan and early parity results.
+  notes, the first smoke test, the decode port plan and early parity results. `docs/volta-lapilli-ab.md`: the Lapilli A/B.
 - `tests/volta/`: compat parity test and kernel harnesses.
 - `volta/tools/`: smoke, accuracy (`acc8091.py`, `acc8093.py`), profiling and memory-guard scripts. They were written for
   the test machine; paths to external benchmark scripts and data are environment variables or placeholders.
