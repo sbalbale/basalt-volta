@@ -692,6 +692,17 @@ void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, flo
                s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
 }
 
+#ifdef BASALT_VOLTA
+std::atomic<int> g_volta_mma_override{-1};   // -1: read BASALT_VOLTA_DSK_MMA env; 0/1: test override
+
+bool volta_use_mma() noexcept {
+    const int ov = g_volta_mma_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    static const bool from_env = [] { const char* e = std::getenv("BASALT_VOLTA_DSK_MMA"); return e && std::atoi(e) != 0; }();
+    return from_env;
+}
+#endif
+
 // tiles of eight columns in one launch, then the last tile of fewer (its own launch)
 template <int CH>
 void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
@@ -704,9 +715,8 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
     // basalt-volta: sm_70 has no m16n8k32 / ldmatrix / cp.async, so dense_sk_mma_kernel runs on volta_compat's warp-shuffle
     // emulation there.  Verify windows of up to kVoltaTileMax columns (2 and 3 streams with MTP: 9 .. 24) take the tiles
     // of eight below in dense_skv_kernel / dense_skg_kernel instead, the same bits.  BASALT_VOLTA_DSK_MMA=1: the MMA form.
-    static const bool volta_mma = [] { const char* e = std::getenv("BASALT_VOLTA_DSK_MMA"); return e && std::atoi(e) != 0; }();
     constexpr int kVoltaTileMax = 32;
-    const bool mma_ok = volta_mma || ncols > kVoltaTileMax;
+    const bool mma_ok = volta_use_mma() || ncols > kVoltaTileMax;
 #else
     constexpr bool mma_ok = true;
 #endif
@@ -856,6 +866,14 @@ void dense_sk_reference(const void* w0, float* y0, int n_out0, const void* w1, f
     const auto s = (cudaStream_t) stream;
     if (n_in == 2048) launch_sk_reference<4>(ncols, w0, y0, n_out0, w1, y1, w1 ? n_out1 : 0, x_q8_1, s);
     else launch_sk_reference<8>(ncols, w0, y0, n_out0, w1, y1, w1 ? n_out1 : 0, x_q8_1, s);
+}
+
+void dense_sk_set_volta_mma(int mode) noexcept {
+#ifdef BASALT_VOLTA
+    g_volta_mma_override.store(mode, std::memory_order_relaxed);
+#else
+    (void) mode;
+#endif
 }
 
 }  // namespace basalt::kernels

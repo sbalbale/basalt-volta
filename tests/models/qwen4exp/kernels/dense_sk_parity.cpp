@@ -10,16 +10,13 @@
 // takes) must carry the reference's bits.  Outputs are poisoned with NaN first, so a column a path skips is a mismatch.
 //
 // The dispatch reads BASALT_VOLTA_DSK_MMA (once), so the program runs its cases under the environment it was given,
-// then, unless --single or the variable is already set, re-runs itself with BASALT_VOLTA_DSK_MMA=1 (the tensor-core
-// form past eight columns).  --bench N: also the mean time of N back-to-back calls of each, in microseconds (the
-// matrices are larger than the L2 at the big shapes).  Exit: 0 all equal, 1 a mismatch, 77 no GPU.
+// then, unless --single or the variable is already set, runs a second pass in-process with the Volta MMA override
+// enabled (the tensor-core form past eight columns).  --bench N: also the mean time of N back-to-back calls of each,
+// in microseconds (the matrices are larger than the L2 at the big shapes).  Exit: 0 all equal, 1 a mismatch, 77 no GPU.
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-
-#include <unistd.h>
-#include <sys/wait.h>
 
 #include <cmath>
 #include <cstdint>
@@ -27,13 +24,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
-#include <string>
 #include <vector>
 
 namespace basalt::kernels {
-// dense_sk.cu's test hook: the generic dense_sk_kernel tiles alone
+// dense_sk.cu's test hooks: the generic dense_sk_kernel tiles alone, and an in-process override for BASALT_VOLTA_DSK_MMA
 void dense_sk_reference(const void* w0, float* y0, int n_out0, const void* w1, float* y1, int n_out1, const void* x_q8_1, int n_in,
                         int ncols, void* stream);
+void dense_sk_set_volta_mma(int mode) noexcept;
 }  // namespace basalt::kernels
 
 namespace k = basalt::kernels;
@@ -133,128 +130,124 @@ int main(int argc, char** argv) {
     cudaEvent_t e0, e1;
     ck(cudaEventCreate(&e0), "event");
     ck(cudaEventCreate(&e1), "event");
-    std::mt19937 rng(20261220);
-    size_t total_bad = 0;
 
-    std::printf("%5s %6s %6s %5s | %10s %9s %10s%s\n", "K", "n0", "n1", "ncols", "outputs", "mismatch", "max_ulp",
-                bench ? "   disp_us    ref_us" : "");
-    for (const Shape& sh : shapes) {
-        const std::vector<uint8_t> hw0 = make_matrix(rng, sh.n_in, sh.n0);
-        const std::vector<uint8_t> hw1 = sh.n1 ? make_matrix(rng, sh.n_in, sh.n1) : std::vector<uint8_t>();
-        const std::vector<uint8_t> hx = make_window(rng, sh.n_in, kMaxCols);
-        void *w0 = nullptr, *w1 = nullptr, *x = nullptr;
-        float *r0 = nullptr, *r1 = nullptr, *d0 = nullptr, *d1 = nullptr;
-        ck(cudaMalloc(&w0, hw0.size()), "w0");
-        ck(cudaMemcpy(w0, hw0.data(), hw0.size(), cudaMemcpyHostToDevice), "w0 up");
-        if (sh.n1) {
-            ck(cudaMalloc(&w1, hw1.size()), "w1");
-            ck(cudaMemcpy(w1, hw1.data(), hw1.size(), cudaMemcpyHostToDevice), "w1 up");
-        }
-        ck(cudaMalloc(&x, hx.size()), "x");   // 256-byte aligned: every path may take it
-        ck(cudaMemcpy(x, hx.data(), hx.size(), cudaMemcpyHostToDevice), "x up");
-        const size_t ny0 = (size_t) kMaxCols * sh.n0, ny1 = (size_t) kMaxCols * sh.n1;
-        ck(cudaMalloc(&r0, ny0 * 4), "r0");
-        ck(cudaMalloc(&d0, ny0 * 4), "d0");
-        if (sh.n1) {
-            ck(cudaMalloc(&r1, ny1 * 4), "r1");
-            ck(cudaMalloc(&d1, ny1 * 4), "d1");
-        }
-        for (const int nc : widths) {
-            if (!k::dense_sk_supported(sh.n_in, nc, sh.n0, sh.n1, w0, w1, x)) {
-                std::printf("%5d %6d %6d %5d | dense_sk_supported() is false: FAIL\n", sh.n_in, sh.n0, sh.n1, nc);
-                ++total_bad;
-                continue;
-            }
-            ck(cudaMemsetAsync(r0, 0xff, ny0 * 4, s), "poison");   // NaN
-            ck(cudaMemsetAsync(d0, 0xff, ny0 * 4, s), "poison");
+    auto run_pass = [&](const char* mma_label) -> int {
+        std::mt19937 rng(20261220);
+        size_t total_bad = 0;
+
+        std::printf("%5s %6s %6s %5s | %10s %9s %10s%s\n", "K", "n0", "n1", "ncols", "outputs", "mismatch", "max_ulp",
+                    bench ? "   disp_us    ref_us" : "");
+        for (const Shape& sh : shapes) {
+            const std::vector<uint8_t> hw0 = make_matrix(rng, sh.n_in, sh.n0);
+            const std::vector<uint8_t> hw1 = sh.n1 ? make_matrix(rng, sh.n_in, sh.n1) : std::vector<uint8_t>();
+            const std::vector<uint8_t> hx = make_window(rng, sh.n_in, kMaxCols);
+            void *w0 = nullptr, *w1 = nullptr, *x = nullptr;
+            float *r0 = nullptr, *r1 = nullptr, *d0 = nullptr, *d1 = nullptr;
+            ck(cudaMalloc(&w0, hw0.size()), "w0");
+            ck(cudaMemcpy(w0, hw0.data(), hw0.size(), cudaMemcpyHostToDevice), "w0 up");
             if (sh.n1) {
-                ck(cudaMemsetAsync(r1, 0xff, ny1 * 4, s), "poison");
-                ck(cudaMemsetAsync(d1, 0xff, ny1 * 4, s), "poison");
+                ck(cudaMalloc(&w1, hw1.size()), "w1");
+                ck(cudaMemcpy(w1, hw1.data(), hw1.size(), cudaMemcpyHostToDevice), "w1 up");
             }
-            k::dense_sk_reference(w0, r0, sh.n0, w1, r1, sh.n1, x, sh.n_in, nc, s);
-            ck(cudaGetLastError(), "reference launch");
-            k::dense_sk(w0, d0, sh.n0, w1, d1, sh.n1, x, sh.n_in, nc, s);
-            ck(cudaStreamSynchronize(s), "sync");
-            size_t bad = 0, n = 0, ref_nan = 0;
-            uint64_t worst = 0;
-            auto cmp = [&](const float* rd, const float* dd, int n_out) {
-                std::vector<float> a((size_t) nc * n_out), b((size_t) nc * n_out);
-                ck(cudaMemcpy(a.data(), rd, a.size() * 4, cudaMemcpyDeviceToHost), "ref down");
-                ck(cudaMemcpy(b.data(), dd, b.size() * 4, cudaMemcpyDeviceToHost), "disp down");
-                for (size_t i = 0; i < a.size(); ++i) {
-                    ref_nan += std::isnan(a[i]);
-                    if (std::memcmp(&a[i], &b[i], 4) != 0) {
-                        ++bad;
-                        const uint64_t u = ulp_diff(a[i], b[i]);
-                        if (u > worst) worst = u;
+            ck(cudaMalloc(&x, hx.size()), "x");   // 256-byte aligned: every path may take it
+            ck(cudaMemcpy(x, hx.data(), hx.size(), cudaMemcpyHostToDevice), "x up");
+            const size_t ny0 = (size_t) kMaxCols * sh.n0, ny1 = (size_t) kMaxCols * sh.n1;
+            ck(cudaMalloc(&r0, ny0 * 4), "r0");
+            ck(cudaMalloc(&d0, ny0 * 4), "d0");
+            if (sh.n1) {
+                ck(cudaMalloc(&r1, ny1 * 4), "r1");
+                ck(cudaMalloc(&d1, ny1 * 4), "d1");
+            }
+            for (const int nc : widths) {
+                if (!k::dense_sk_supported(sh.n_in, nc, sh.n0, sh.n1, w0, w1, x)) {
+                    std::printf("%5d %6d %6d %5d | dense_sk_supported() is false: FAIL\n", sh.n_in, sh.n0, sh.n1, nc);
+                    ++total_bad;
+                    continue;
+                }
+                ck(cudaMemsetAsync(r0, 0xff, ny0 * 4, s), "poison");   // NaN
+                ck(cudaMemsetAsync(d0, 0xff, ny0 * 4, s), "poison");
+                if (sh.n1) {
+                    ck(cudaMemsetAsync(r1, 0xff, ny1 * 4, s), "poison");
+                    ck(cudaMemsetAsync(d1, 0xff, ny1 * 4, s), "poison");
+                }
+                k::dense_sk_reference(w0, r0, sh.n0, w1, r1, sh.n1, x, sh.n_in, nc, s);
+                ck(cudaGetLastError(), "reference launch");
+                k::dense_sk(w0, d0, sh.n0, w1, d1, sh.n1, x, sh.n_in, nc, s);
+                ck(cudaStreamSynchronize(s), "sync");
+                size_t bad = 0, n = 0, ref_nan = 0;
+                uint64_t worst = 0;
+                auto cmp = [&](const float* rd, const float* dd, int n_out) {
+                    std::vector<float> a((size_t) nc * n_out), b((size_t) nc * n_out);
+                    ck(cudaMemcpy(a.data(), rd, a.size() * 4, cudaMemcpyDeviceToHost), "ref down");
+                    ck(cudaMemcpy(b.data(), dd, b.size() * 4, cudaMemcpyDeviceToHost), "disp down");
+                    for (size_t i = 0; i < a.size(); ++i) {
+                        ref_nan += std::isnan(a[i]);
+                        if (std::memcmp(&a[i], &b[i], 4) != 0) {
+                            ++bad;
+                            const uint64_t u = ulp_diff(a[i], b[i]);
+                            if (u > worst) worst = u;
+                        }
                     }
+                    n += a.size();
+                };
+                cmp(r0, d0, sh.n0);
+                if (sh.n1) cmp(r1, d1, sh.n1);
+                if (ref_nan) {   // the reference itself left outputs unwritten: the harness, not the dispatch
+                    std::printf("%5d %6d %6d %5d | reference left %zu outputs NaN: FAIL\n", sh.n_in, sh.n0, sh.n1, nc, ref_nan);
+                    ++total_bad;
+                    continue;
                 }
-                n += a.size();
-            };
-            cmp(r0, d0, sh.n0);
-            if (sh.n1) cmp(r1, d1, sh.n1);
-            if (ref_nan) {   // the reference itself left outputs unwritten: the harness, not the dispatch
-                std::printf("%5d %6d %6d %5d | reference left %zu outputs NaN: FAIL\n", sh.n_in, sh.n0, sh.n1, nc, ref_nan);
-                ++total_bad;
-                continue;
-            }
-            total_bad += bad;
-            char ulp[24];
-            if (worst == UINT64_MAX) std::snprintf(ulp, sizeof ulp, "NaN");
-            else std::snprintf(ulp, sizeof ulp, "%llu", (unsigned long long) worst);
-            std::printf("%5d %6d %6d %5d | %10zu %9zu %10s", sh.n_in, sh.n0, sh.n1, nc, n, bad, ulp);
-            if (bench > 0) {
-                float ms_d = 0.f, ms_r = 0.f;
-                for (int pass = 0; pass < 2; ++pass) {
-                    auto run = [&] {
-                        if (pass == 0) k::dense_sk(w0, d0, sh.n0, w1, d1, sh.n1, x, sh.n_in, nc, s);
-                        else k::dense_sk_reference(w0, r0, sh.n0, w1, r1, sh.n1, x, sh.n_in, nc, s);
-                    };
-                    run();   // warm (attributes, module load)
-                    ck(cudaEventRecord(e0, s), "rec");
-                    for (int it = 0; it < bench; ++it) run();
-                    ck(cudaEventRecord(e1, s), "rec");
-                    ck(cudaEventSynchronize(e1), "sync");
-                    ck(cudaEventElapsedTime(pass == 0 ? &ms_d : &ms_r, e0, e1), "elapsed");
+                total_bad += bad;
+                char ulp[24];
+                if (worst == UINT64_MAX) std::snprintf(ulp, sizeof ulp, "NaN");
+                else std::snprintf(ulp, sizeof ulp, "%llu", (unsigned long long) worst);
+                std::printf("%5d %6d %6d %5d | %10zu %9zu %10s", sh.n_in, sh.n0, sh.n1, nc, n, bad, ulp);
+                if (bench > 0) {
+                    float ms_d = 0.f, ms_r = 0.f;
+                    for (int pass = 0; pass < 2; ++pass) {
+                        auto run = [&] {
+                            if (pass == 0) k::dense_sk(w0, d0, sh.n0, w1, d1, sh.n1, x, sh.n_in, nc, s);
+                            else k::dense_sk_reference(w0, r0, sh.n0, w1, r1, sh.n1, x, sh.n_in, nc, s);
+                        };
+                        run();   // warm (attributes, module load)
+                        ck(cudaEventRecord(e0, s), "rec");
+                        for (int it = 0; it < bench; ++it) run();
+                        ck(cudaEventRecord(e1, s), "rec");
+                        ck(cudaEventSynchronize(e1), "sync");
+                        ck(cudaEventElapsedTime(pass == 0 ? &ms_d : &ms_r, e0, e1), "elapsed");
+                    }
+                    std::printf(" %9.1f %9.1f", 1000.f * ms_d / bench, 1000.f * ms_r / bench);
                 }
-                std::printf(" %9.1f %9.1f", 1000.f * ms_d / bench, 1000.f * ms_r / bench);
+                std::printf("%s\n", bad ? "  MISMATCH" : "");
             }
-            std::printf("%s\n", bad ? "  MISMATCH" : "");
+            cudaFree(w0);
+            cudaFree(w1);
+            cudaFree(x);
+            cudaFree(r0);
+            cudaFree(r1);
+            cudaFree(d0);
+            cudaFree(d1);
         }
-        cudaFree(w0);
-        cudaFree(w1);
-        cudaFree(x);
-        cudaFree(r0);
-        cudaFree(r1);
-        cudaFree(d0);
-        cudaFree(d1);
-    }
-    int rc = total_bad ? 1 : 0;
-    std::printf("dense_sk_parity (BASALT_VOLTA_DSK_MMA=%s): %s\n", env_mma ? env_mma : "(unset)",
-                rc ? "FAIL" : "all outputs bitwise equal");
-    std::fflush(stdout);
+        const int pass_rc = total_bad ? 1 : 0;
+        std::printf("dense_sk_parity (BASALT_VOLTA_DSK_MMA=%s): %s\n", mma_label,
+                    pass_rc ? "FAIL" : "all outputs bitwise equal");
+        std::fflush(stdout);
+        return pass_rc;
+    };
 
-    if (!single && env_mma == nullptr) {   // the tensor-core form: a fresh process (the dispatch reads the variable once)
+    k::dense_sk_set_volta_mma(-1);
+    int rc = run_pass(env_mma ? env_mma : "(unset)");
+
+    if (!single && env_mma == nullptr) {   // the tensor-core form, in-process via the test hook
         std::printf("\n--- re-run with BASALT_VOLTA_DSK_MMA=1 ---\n");
         std::fflush(stdout);
-        const pid_t pid = fork();
-        if (pid == 0) {
-            setenv("BASALT_VOLTA_DSK_MMA", "1", 1);
-            std::vector<std::string> args = {"/proc/self/exe", "--single"};
-            if (bench > 0) {
-                args.push_back("--bench");
-                args.push_back(std::to_string(bench));
-            }
-            std::vector<char*> av;
-            for (auto& a : args) av.push_back(a.data());
-            av.push_back(nullptr);
-            execv("/proc/self/exe", av.data());
-            std::perror("execv");
-            _exit(2);
-        }
-        int st = 0;
-        if (pid < 0 || waitpid(pid, &st, 0) < 0 || !WIFEXITED(st)) rc = rc ? rc : 2;
-        else if (WEXITSTATUS(st) != 0 && WEXITSTATUS(st) != 77) rc = rc ? rc : WEXITSTATUS(st);
+        k::dense_sk_set_volta_mma(1);
+        const int rc2 = run_pass("1");
+        k::dense_sk_set_volta_mma(-1);
+        if (rc2 != 0) rc = rc ? rc : rc2;
     }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaStreamDestroy(s);
     return rc;
 }
