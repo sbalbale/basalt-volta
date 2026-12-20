@@ -1,4 +1,4 @@
-== t3sub1 bin=/opt/basalt-volta/bin/basalt.lap 3dc92cd92903 env=[] extra=[] suite=draft Sun Dec 20 02:24:29 UTC 2026
+== t3sub1 bin=<basalt-volta>/bin/basalt.lap 3dc92cd92903 env=[] extra=[] suite=draft Sun Dec 20 02:24:29 UTC 2026
 ready after 2s
 {"p": "q1", "rep": 0, "wall": 1.94, "n": 347, "done": [{"acc": 77.0, "dl": 5.3, "n": 347, "tps": 216.4}], "timing": [{"win": 65, "T": 6.72, "tpw": 5.34, "msw": 24.67}], "tag": "t3sub1"}
 {"p": "q2", "rep": 0, "wall": 1.56, "n": 232, "done": [{"acc": 73.0, "dl": 4.7, "n": 232, "tps": 180.1}], "timing": [{"win": 1, "T": 1.0, "tpw": 1.0, "msw": 10.92}, {"win": 49, "T": 6.12, "tpw": 4.71, "msw": 26.29}], "tag": "t3sub1"}

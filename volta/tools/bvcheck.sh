@@ -1,8 +1,8 @@
 #!/bin/bash
 # Full check against a running server on :8093. Usage: bvcheck.sh [noneedle]
-M=qwen4-35b-a3b-strata-256k
+M=${MODEL:-qwen4-35b-a3b}
 O=${RESULTS_DIR:-results}/basalt-$(date +%Y%m%d-%H%M%S).txt; echo $O
-B="python3 -I ${BENCH_PY:-bench.py} http://127.0.0.1:8093 qwen4-35b-a3b x"
+B="python3 -I ${BENCH_PY:-bench.py} http://127.0.0.1:8093 $M x"
 for i in 1 2; do $B decode 2>&1 | tail -1 | cut -c1-150 >> $O; done
 $B prefill 2>&1 | tail -1 | cut -c1-150 >> $O
 $B multi 2 2>&1 | tail -1 >> $O

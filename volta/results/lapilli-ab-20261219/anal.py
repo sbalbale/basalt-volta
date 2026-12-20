@@ -1,6 +1,6 @@
 # anal.py PREFIX:ARM [PREFIX:ARM ...]: res-<tag>.jsonl files whose tag starts with PREFIX, grouped as ARM.
 import json, sys, glob, collections, statistics as st
-D = '/opt/basalt-volta-lab/lap'
+D = '/tmp/basalt-volta-lab/lap'
 arms = collections.OrderedDict()
 for a in sys.argv[1:]:
     pre, arm = a.split(':')

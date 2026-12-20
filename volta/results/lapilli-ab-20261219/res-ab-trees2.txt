@@ -1,4 +1,4 @@
-== ab-trees2 bin=/opt/basalt-volta/bin/basalt.lap 3dc92cd92903 env=[BASALT_VOLTA_GDN_TREES=1] extra=[] suite=greedy,decode,multi,draft Sun Dec 20 02:20:15 UTC 2026
+== ab-trees2 bin=<basalt-volta>/bin/basalt.lap 3dc92cd92903 env=[BASALT_VOLTA_GDN_TREES=1] extra=[] suite=greedy,decode,multi,draft Sun Dec 20 02:20:15 UTC 2026
 ready after 2s
 lap-ab-trees2 gsm8k 1/1 secs 40
 {"p": "essay", "rep": 0, "wall": 3.45, "n": 400, "done": [{"acc": 48.0, "dl": 1.6, "n": 400, "tps": 117.3}], "timing": [{"win": 243, "T": 2.33, "tpw": 1.65, "msw": 14.03}], "tag": "ab-trees2"}

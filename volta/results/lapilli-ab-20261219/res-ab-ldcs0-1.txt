@@ -1,4 +1,4 @@
-== ab-ldcs0-1 bin=/opt/basalt-volta/bin/basalt.lap 3dc92cd92903 env=[BASALT_VOLTA_LDCS=0] extra=[] suite=greedy,decode,multi,draft Sun Dec 20 02:12:29 UTC 2026
+== ab-ldcs0-1 bin=<basalt-volta>/bin/basalt.lap 3dc92cd92903 env=[BASALT_VOLTA_LDCS=0] extra=[] suite=greedy,decode,multi,draft Sun Dec 20 02:12:29 UTC 2026
 ready after 2s
 ZeroDivisionError: division by zero
 {"p": "essay", "rep": 0, "wall": 3.16, "n": 400, "done": [{"acc": 57.0, "dl": 1.8, "n": 400, "tps": 128.3}], "timing": [{"win": 219, "T": 2.46, "tpw": 1.83, "msw": 14.24}], "tag": "ab-ldcs0-1"}

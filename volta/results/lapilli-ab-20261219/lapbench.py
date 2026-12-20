@@ -4,7 +4,7 @@ import json, sys, time, threading, urllib.request, re, os
 PORT, SRVLOG, OUT, TAG, MODE = sys.argv[1:6]
 REPS = int(sys.argv[6]) if len(sys.argv) > 6 else 3
 URL = f"http://127.0.0.1:{PORT}/v1/chat/completions"
-B = "/opt/llama-qwen4/bench"
+B = "bench"
 ENG = None
 for l in open(SRVLOG, errors="replace"):
     m = re.search(r"engine log: (\S+)", l)

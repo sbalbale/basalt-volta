@@ -1,4 +1,4 @@
-== t3wv1 bin=/opt/basalt-volta/bin/basalt.lap 3dc92cd92903 env=[] extra=[--draft-vocab /opt/basalt-volta-lab/lap/wv.bin] suite=draft Sun Dec 20 02:26:06 UTC 2026
+== t3wv1 bin=<basalt-volta>/bin/basalt.lap 3dc92cd92903 env=[] extra=[--draft-vocab /tmp/basalt-volta-lab/lap/wv.bin] suite=draft Sun Dec 20 02:26:06 UTC 2026
 ready after 2s
 {"p": "q1", "rep": 0, "wall": 2.19, "n": 338, "done": [{"acc": 74.0, "dl": 5.1, "n": 338, "tps": 182.3}], "timing": [{"win": 66, "T": 6.62, "tpw": 5.12, "msw": 28.1}], "tag": "t3wv1"}
 {"p": "q2", "rep": 0, "wall": 2.06, "n": 295, "done": [{"acc": 73.0, "dl": 4.7, "n": 295, "tps": 165.4}], "timing": [{"win": 1, "T": 1.0, "tpw": 1.0, "msw": 10.66}, {"win": 63, "T": 6.0, "tpw": 4.67, "msw": 28.31}], "tag": "t3wv1"}
@@ -15,9 +15,9 @@ ready after 2s
 {"p": "essay", "rep": 1, "wall": 4.64, "n": 512, "done": [{"acc": 57.0, "dl": 1.9, "n": 512, "tps": 115.0}], "timing": [{"win": 268, "T": 2.62, "tpw": 1.91, "msw": 16.62}], "tag": "t3wv1"}
 {"p": "code", "rep": 1, "wall": 3.63, "n": 512, "done": [{"acc": 69.0, "dl": 3.4, "n": 512, "tps": 152.2}], "timing": [{"win": 1, "T": 1.0, "tpw": 1.0, "msw": 10.85}, {"win": 150, "T": 4.49, "tpw": 3.41, "msw": 22.43}], "tag": "t3wv1"}
 Traceback (most recent call last):
-  File "/opt/basalt-volta-lab/lap/lapbench.py", line 66, in <module>
+  File "/tmp/basalt-volta-lab/lap/lapbench.py", line 66, in <module>
     r = chat(c, 512, th, ex); time.sleep(0.3); rec(p=name, rep=rep, **r, **parse(new_lines()))
-  File "/opt/basalt-volta-lab/lap/lapbench.py", line 44, in chat
+  File "/tmp/basalt-volta-lab/lap/lapbench.py", line 44, in chat
     with urllib.request.urlopen(rq, timeout=1800) as f: d = json.load(f)
          ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
   File "/usr/lib/python3.13/urllib/request.py", line 189, in urlopen
