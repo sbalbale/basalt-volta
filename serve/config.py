@@ -174,12 +174,24 @@ def option_words(where: str, key, value, act, here: Path) -> list[str]:
     words: list[str] = []
     for item in items:
         if isinstance(item, bool) or not isinstance(item, (str, int, float)):
-            raise ValueError(f"{where}.{key}: expected a string or number, not {item!r}")
+            # a value that may hold a credential is named by its type only, never shown
+            shown = f"a {type(item).__name__}" if name in UNSHOWN or secret_name(name) else repr(item)
+            raise ValueError(f"{where}.{key}: expected a string or number, not {shown}")
         item = str(item)
         if name in CONFIG_PATHS and item:
             item = str((here / os.path.expanduser(item)))
         words += [flag, item]
     return words
+
+
+def check_web_flags(a) -> None:
+    """The page's own listener flags that only make sense together (serve, doctor and config check): ValueError."""
+    if a.web_host is not None and a.web_port is None:
+        raise ValueError("--web-host needs --web-port N")
+    if a.web_api_url is not None and a.web_port is None:
+        raise ValueError("--web-api-url needs --web-port N")
+    if a.web_port is not None and a.web_port == a.port:
+        raise ValueError("--web-port must differ from --port")
 
 
 def config_name(key) -> str:
@@ -218,6 +230,7 @@ def read_config(path: str) -> dict:
     return raw
 
 
+UNSHOWN = frozenset({"web-api-url"})     # settings whose rejected values are not repeated (they may hold a credential)
 SECRET_WORDS = frozenset({"key", "apikey", "token", "secret", "password", "passwd"})
 
 

@@ -33,7 +33,7 @@ faulthandler.enable()   # a segfault leaves a Python traceback on stderr, before
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
 from serve import ROOT, service  # noqa: E402
-from serve.config import (build_parser, check_engine_flags,  # noqa: E402
+from serve.config import (build_parser, check_engine_flags, check_web_flags,  # noqa: E402
                           engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on, settings_view,
                           sampling_defaults_from_config, sampling_items, shared_line, slots_text,
                           start_items, with_spec)
@@ -126,12 +126,7 @@ def check_listener(host: str, port: int, flag: str) -> None:
 
 def check_web_listener(a) -> str:
     """Check the page's own listener when configured and return its bind address, for both serve and doctor."""
-    if a.web_host is not None and a.web_port is None:
-        raise ValueError("--web-host needs --web-port N")
-    if a.web_api_url is not None and a.web_port is None:
-        raise ValueError("--web-api-url needs --web-port N")
-    if a.web_port == a.port:
-        raise ValueError("--web-port must differ from --port")
+    check_web_flags(a)
     web_host = a.web_host or "127.0.0.1"                # the page stays on this PC unless --web-host says otherwise
     if a.web_port is not None:
         try:                                             # fail fast if the web port is taken
