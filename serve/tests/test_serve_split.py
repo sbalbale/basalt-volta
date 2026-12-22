@@ -108,10 +108,12 @@ class Start(unittest.TestCase):
         self.assertIn("--web-api-url needs --web-port N", err)
 
     def test_a_web_api_url_the_page_cannot_use_is_refused(self):
-        for bad in ("ftp://host/", "host:5800", "//host/", "https://u:p@host/", "https://host/?k=1", ""):
+        for bad in ("ftp://host/", "host:5800", "//host/", "https://u:s3cret@host/", "https://host/?k=s3cret", "",
+                    "/proxy?", "https://host:65536/"):
             code, err = _start_refused("--port", str(_free_port()), "--web-port", str(_free_port()), "--web-api-url", bad)
             self.assertEqual(code, 2, (bad, err))
             self.assertIn("--web-api-url", err)
+            self.assertNotIn("s3cret", err)                                 # a refused URL is not repeated
 
     def test_the_config_file_form_is_refused_the_same_way(self):
         port = _free_port()
@@ -196,7 +198,9 @@ class SplitListeners(unittest.TestCase):
         self.assertIn(b'<script>window.BT_API_ORIGIN = "/";</script>\n<script', body)  # its own origin, no port
         self.assertNotIn(b"location.hostname", body)
         self.assertIn(b'"https://api.example.com/v1-proxy/"', api_origin_script(None, 1, "https://api.example.com/v1-proxy/"))
-        self.assertNotIn(b"</script", api_origin_script(None, 1, "/</script>").split(b"</script>")[0])
+        broken = api_origin_script(None, 1, "/</script><script>alert(1)</script>")
+        self.assertEqual(broken.count(b"</script>"), 1)                               # only its own closing tag
+        self.assertIn(b'"/\\u003c/script>\\u003cscript>alert(1)\\u003c/script>"', broken)
 
     def test_one_page_origin_passes_the_api_cors_and_no_other(self):
         self._start("k3y")

@@ -306,6 +306,7 @@ class JsonReport(Settings):
             api = str(free_port())
             cases = [(["--web-port", api], "--web-port must differ from --port"),
                      (["--web-host", "127.0.0.1"], "--web-host needs --web-port N"),
+                     (["--web-api-url", "/"], "--web-api-url needs --web-port N"),
                      (["--web-port", str(web)], f"port {web} is in use (--web-port N)")]
             for opts, reason in cases:
                 with self.subTest(opts=opts):
@@ -313,6 +314,13 @@ class JsonReport(Settings):
                     self.assertEqual((code, doc["ok"], err), (doctor.PROBLEMS, False, ""))
                     self.assertEqual([c for c in doc["checks"] if c["status"] == "fail"],
                                      [{"id": "web_port", "status": "fail", "message": reason}])
+
+    def test_a_web_api_url_the_page_cannot_use_fails_without_repeating_it(self):
+        code, doc, err = self.report("--port", str(free_port()), "--web-port", str(free_port()),
+                                     "--web-api-url", "https://u:s3cret@h/")
+        self.assertNotEqual(code, 0)
+        self.assertIn("--web-api-url", json.dumps(doc) + err)
+        self.assertNotIn("s3cret", json.dumps(doc) + err)
 
     def test_models_dir_names_the_disk_before_any_model_exists(self):
         folder = self.here / "not" / "yet"

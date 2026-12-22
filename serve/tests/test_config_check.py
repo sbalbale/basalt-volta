@@ -42,6 +42,15 @@ class ConfigCheck(unittest.TestCase):
         errors = self.check({"version": 2, "engine": {"nonesuch": 1}, "models": [{"model": "a"}, {"model": "b"}]}, {"--kv"})
         self.assertEqual([(e["path"], e["message"]) for e in errors], [("engine", "--nonesuch is not an engine flag")])
 
+    def test_a_web_api_url_the_page_cannot_use_is_an_error_that_does_not_repeat_it(self):
+        errors = self.check({"version": 2, "server": {"web-port": 8096, "web-api-url": "https://u:s3cret@h/"},
+                             "models": [{"model": "m.basalt"}]}, {"--kv"})
+        self.assertTrue(errors)
+        self.assertEqual([e["path"] for e in errors], ["--web-api-url"])
+        self.assertNotIn("s3cret", json.dumps(errors))
+        self.assertEqual(self.check({"version": 2, "server": {"web-port": 8096, "web-api-url": "/"},
+                                     "models": [{"model": "m.basalt"}]}, {"--kv"}), [])
+
     def test_invalid_values_are_named_with_their_flag(self):
         errors = self.check({"version": 2, "server": {"port": "abc"}, "models": [{"model": "m"}]})
         self.assertEqual(errors, [{"path": "--port", "message": "invalid int value: 'abc'"}])

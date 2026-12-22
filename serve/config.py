@@ -17,6 +17,7 @@ if __name__ == "__main__":  # basalt-bench runs this file from the caller's work
 from serve import ROOT, flag_table
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
+from serve.security import web_api_url_of
 from serve.util.config_json import load_config_json
 from serve.util.console import tagged
 from serve.util.parallel import parallel_map
@@ -778,10 +779,19 @@ def video_tokens(text: str) -> int:
     return n
 
 
+def web_api_url(text: str) -> str:
+    """argparse type: the --web-api-url (security.web_api_url_of), refused without repeating the value."""
+    try:
+        return web_api_url_of(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e).removeprefix("--web-api-url: ")) from None
+
+
 # the converters a server option's `type` names in the flag table
 CONVERTERS = {"int": int, "float": float, "lower": str.lower, "running-count": running_count, "kv-pool": kv_pool_setting,
               "vision": vision_setting, "image-url-host": image_url_host, "budget": budget_count, "answer-room": answer_room,
-              "cost": cost_rate, "video-tokens": video_tokens}
+              "cost": cost_rate, "video-tokens": video_tokens,
+              "web-api-url": web_api_url}
 ACTIONS = {"switch": "store_true", "append": "append", "on-off": argparse.BooleanOptionalAction}
 
 

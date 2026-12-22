@@ -39,6 +39,7 @@ from serve.config import (  # noqa: E402
     split_engine_extras,
     vision_setting,
     video_tokens,
+    web_api_url,
 )
 from serve import flag_table  # noqa: E402
 from serve.engine.flags import flag_value  # noqa: E402
@@ -748,6 +749,8 @@ class EveryOption(unittest.TestCase):
             return "1"
         if act.type is video_tokens:
             return 1024
+        if act.type is web_api_url:                         # --web-api-url: a path from the page's own origin
+            return "/"
         if act.type is float or act.type is cost_rate:   # --cost-*: a price per million tokens
             return 0.25
         if act.dest in SAMPLING_KEYS:                      # the model file's checks apply
