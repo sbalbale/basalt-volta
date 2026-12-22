@@ -228,9 +228,11 @@ paths, Kobold, the tokenizer routes, `/metrics`, `/props`, `/slots`. Each answer
 `/health` and `/api/health` answer on both. `--api-key` guards both as on one port: the page loads without it, its data
 needs it. The chat, Salty and the Benchmark call `--port` at the host the browser opened the page by (or at `--host` when
 that is one address other than `--web-host`), and the API port lets the page in through CORS without a `--cors-origin`.
-Behind a reverse proxy, say one that serves the page over HTTPS, the browser cannot reach `--port` itself: route `/v1/` to
-`--port` on the proxy and give `--web-api-url /`, and the page calls the APIs on its own origin (an `http(s)` URL names
-another origin, which then needs `--cors-origin`). The key still guards every call; the page asks for it and never holds it.
+Behind a reverse proxy, say one that serves the page over HTTPS, the browser cannot reach `--port` itself: route exactly
+`/v1/chat/completions` to `--port` on the proxy and give `--web-api-url /`, and the page sends it to its own origin. Route
+nothing else under `/v1/` there: the page's model controls (`/v1/load`, `/v1/unload`, `/v1/vram`, `/v1/trace`,
+`/v1/cache/clear`) stay on the page's port. An `http(s)` URL names another origin, which then needs `--cors-origin`. The URL
+is part of every page, so it takes no query, fragment or credentials; the key stays where it was, typed into the page.
 `--open` opens the page's port. A port in use stops the start, naming its flag, and so do `--web-port` equal to `--port`
 and `--web-host` or `--web-api-url` without `--web-port`.
 

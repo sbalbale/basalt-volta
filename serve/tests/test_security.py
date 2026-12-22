@@ -88,9 +88,17 @@ class WebApiUrl(unittest.TestCase):
 
     def test_what_the_page_cannot_use_or_should_not_show_is_refused(self):
         for bad in ("", "basalt", "//evil.example/", "ftp://h/", "https://", "javascript:alert(1)",
-                    "https://u:p@h/", "https://h/?key=1", "https://h/#k", "/a b", "/\\evil"):
-            with self.assertRaises(ValueError, msg=bad):
+                    "https://u:p@h/", "https://@h/", "https://h/?key=1", "https://h/#k", "/proxy?", "/proxy#",
+                    "https://api.invalid:bad", "https://api.invalid:65536/", "https://[::1", "/a b", "/\\evil",
+                    "/a\x00b"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
                 web_api_url_of(bad)
+
+    def test_a_refusal_does_not_repeat_the_value(self):
+        with self.assertRaises(ValueError) as e:
+            web_api_url_of("https://user:s3cret@h/?token=t0ken")
+        self.assertNotIn("s3cret", str(e.exception))
+        self.assertNotIn("t0ken", str(e.exception))
 
 
 class OriginCheck(unittest.TestCase):
