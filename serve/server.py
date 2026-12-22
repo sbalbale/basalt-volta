@@ -50,7 +50,8 @@ from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, eng
 from serve.models import dialect_for  # noqa: E402
 from serve.handler import Server, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
-                            exposed_without_key, lan_addresses, origins_of, url_host)
+                            exposed_without_key, lan_addresses, origins_of, url_host,
+                            web_api_url_of)
 from serve.router import Router  # noqa: E402
 from serve.startup import Registry, Shared  # noqa: E402
 from serve.service_sleep import meminfo_mib  # noqa: E402
@@ -128,6 +129,10 @@ def check_web_listener(a) -> str:
     """Check the page's own listener when configured and return its bind address, for both serve and doctor."""
     if a.web_host is not None and a.web_port is None:
         raise ValueError("--web-host needs --web-port N")
+    if a.web_api_url is not None and a.web_port is None:
+        raise ValueError("--web-api-url needs --web-port N")
+    if a.web_api_url is not None:
+        web_api_url_of(a.web_api_url)                   # a URL the page could not use stops the start
     if a.web_port == a.port:
         raise ValueError("--web-port must differ from --port")
     web_host = a.web_host or "127.0.0.1"                # the page stays on this PC unless --web-host says otherwise
@@ -743,7 +748,8 @@ def main() -> int:
                          for m, _, file_engine, cli_engine in settings])
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
                     queue_timeout=a.queue_timeout, pool_spread=a.pool_spread)
-    httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port)
+    httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port,
+                  web_api_url=None if a.web_api_url is None else web_api_url_of(a.web_api_url))
     page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
     here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"
     # the one place the addresses and the APIs are printed: the server listens before the models are checked

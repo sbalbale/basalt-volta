@@ -19,7 +19,8 @@ from serve.engine.mock import MockEngine  # noqa: E402
 from serve.handler import CONTROL_BODY_MAX, POST_ONLY_PATHS, Server, make_handler, serve  # noqa: E402
 from serve.handler_chat import HOSTED_TOOLS_NOTED_MAX  # noqa: E402
 from serve.security import (allowed_hosts_of, api_key_from_file, api_key_of, host_allowed, host_name,  # noqa: E402
-                            host_names_for, key_matches, origin_allowed, page_origin)
+                            host_names_for, key_matches, origin_allowed, page_origin,
+                            web_api_url_of)
 from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
@@ -76,6 +77,20 @@ class HostCheck(unittest.TestCase):
 
     def test_any_host(self):
         self.assertTrue(host_allowed("evil.example.com", LOCAL, any_host=True))
+
+
+class WebApiUrl(unittest.TestCase):
+    def test_a_path_or_an_http_url_ends_in_a_slash(self):
+        self.assertEqual(web_api_url_of("/"), "/")
+        self.assertEqual(web_api_url_of("/basalt"), "/basalt/")
+        self.assertEqual(web_api_url_of(" https://ai.example.com "), "https://ai.example.com/")
+        self.assertEqual(web_api_url_of("http://[::1]:5800/"), "http://[::1]:5800/")
+
+    def test_what_the_page_cannot_use_or_should_not_show_is_refused(self):
+        for bad in ("", "basalt", "//evil.example/", "ftp://h/", "https://", "javascript:alert(1)",
+                    "https://u:p@h/", "https://h/?key=1", "https://h/#k", "/a b", "/\\evil"):
+            with self.assertRaises(ValueError, msg=bad):
+                web_api_url_of(bad)
 
 
 class OriginCheck(unittest.TestCase):

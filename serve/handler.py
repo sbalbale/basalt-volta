@@ -134,9 +134,13 @@ def starting_guard(method):
     return guarded
 
 
-def api_origin_script(api_host: str | None, api_port: int) -> bytes:
-    """The script that tells a page on the web listener where the client APIs are: the host the browser used for the
-    page (a LAN address, a host name, localhost), or `api_host` when the API listens on an address of its own."""
+def api_origin_script(api_host: str | None, api_port: int, api_url: str | None = None) -> bytes:
+    """The script that tells a page on the web listener where the client APIs are: `api_url` (--web-api-url) when a
+    proxy in front of the page carries them, else the host the browser used for the page (a LAN address, a host name,
+    localhost) or `api_host` when the API listens on an address of its own, at `api_port`."""
+    if api_url is not None:
+        url = json.dumps(api_url).replace("<", "\\u003c")
+        return f'<script>window.BT_API_ORIGIN = {url};</script>\n'.encode()
     host = json.dumps(api_host).replace("<", "\\u003c")
     return (f'<script>window.BT_API_ORIGIN = location.protocol + "//" + ({host} || location.hostname) + ":{api_port}/";'
             f'</script>\n').encode()
@@ -910,10 +914,12 @@ class Server(ThreadingHTTPServer):
             super().handle_error(request, client_address)
 
 
-def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None) -> ThreadingHTTPServer:
+def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0.0.1", web_port=None,
+          web_api_url=None) -> ThreadingHTTPServer:
     """The listening server. With `web_port` apart from `port`, two listeners: the page and its data on
     `web_host`/`web_port`, the client APIs on `host`/`port`; the API-side server is returned, its `.web` holding the
-    page-side one, and both end with it. Without `web_port`: one socket."""
+    page-side one, and both end with it; `web_api_url` is where the page calls the APIs, when a proxy carries them.
+    Without `web_port`: one socket."""
     router = target if isinstance(target, Router) else Router([target])
     shared = router.shared
     split = web_port is not None
@@ -932,7 +938,7 @@ def serve(target: Service | Router, host="127.0.0.1", port=8080, web_host="127.0
         httpd = Server((host, port), make_handler(router, surface="api", web_port=web_port))
         try:
             web = Server((web_host, web_port), make_handler(router, surface="web",
-                                                            api_script=api_origin_script(api_host, port)))
+                                                            api_script=api_origin_script(api_host, port, web_api_url)))
         except OSError:
             httpd.server_close()
             raise

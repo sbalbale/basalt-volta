@@ -4,6 +4,7 @@ from __future__ import annotations
 import hmac
 import ipaddress
 import socket
+from urllib.parse import urlsplit
 
 
 LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
@@ -124,6 +125,21 @@ def url_host(host: str) -> str:
     if ":" in here and not (here.startswith("[") and here.endswith("]")):
         return f"[{here}]"
     return here
+
+
+def web_api_url_of(value) -> str:
+    """The --web-api-url: an absolute http(s) URL or a path from the page's own origin ("/"), ending in "/" so the page
+    appends "v1/..." to it. No query, fragment or credentials: a key in a URL the page shows would reach every viewer."""
+    url = str(value).strip()
+    if url.startswith("/") and not url.startswith("//"):
+        parts = urlsplit("http://page" + url)
+    else:
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(f"--web-api-url {value!r}: give an http(s) URL or a path that starts with /")
+    if parts.query or parts.fragment or parts.username or parts.password or "\\" in url or any(c.isspace() for c in url):
+        raise ValueError(f"--web-api-url {value!r}: no query, fragment, user or password")
+    return url if url.endswith("/") else url + "/"
 
 
 def _name_in(name: str, names) -> bool:

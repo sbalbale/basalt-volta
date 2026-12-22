@@ -102,6 +102,17 @@ class Start(unittest.TestCase):
         self.assertEqual(code, 2, err)
         self.assertIn("--web-host needs --web-port N", err)
 
+    def test_a_web_api_url_without_a_web_port_is_refused(self):
+        code, err = _start_refused("--port", str(_free_port()), "--web-api-url", "/")
+        self.assertEqual(code, 2, err)
+        self.assertIn("--web-api-url needs --web-port N", err)
+
+    def test_a_web_api_url_the_page_cannot_use_is_refused(self):
+        for bad in ("ftp://host/", "host:5800", "//host/", "https://u:p@host/", "https://host/?k=1", ""):
+            code, err = _start_refused("--port", str(_free_port()), "--web-port", str(_free_port()), "--web-api-url", bad)
+            self.assertEqual(code, 2, (bad, err))
+            self.assertIn("--web-api-url", err)
+
     def test_the_config_file_form_is_refused_the_same_way(self):
         port = _free_port()
         with tempfile.TemporaryDirectory() as d:
@@ -131,9 +142,9 @@ class SplitListeners(unittest.TestCase):
         self.api_port = _free_port()
         self.web_port = _free_port()
 
-    def _start(self, key=""):
+    def _start(self, key="", web_api_url=None):
         self.httpd = serve(_service(key), host="127.0.0.1", port=self.api_port,
-                           web_host="127.0.0.1", web_port=self.web_port)
+                           web_host="127.0.0.1", web_port=self.web_port, web_api_url=web_api_url)
         self.addCleanup(self._stop)
 
     def _stop(self):
@@ -178,6 +189,14 @@ class SplitListeners(unittest.TestCase):
         self.assertNotIn(b"127.0.0.1", script)
         self.assertIn(b'"10.0.0.5"', api_origin_script("10.0.0.5", self.api_port))  # an API on an address of its own
         self.assertNotIn(b"</script", api_origin_script("</script>", 1).split(b"</script>")[0])
+
+    def test_behind_a_proxy_the_page_calls_the_api_url_it_was_given(self):
+        self._start("k3y", web_api_url="/")
+        body = _request(self.web_port, "/")[1]
+        self.assertIn(b'<script>window.BT_API_ORIGIN = "/";</script>\n<script', body)  # its own origin, no port
+        self.assertNotIn(b"location.hostname", body)
+        self.assertIn(b'"https://api.example.com/v1-proxy/"', api_origin_script(None, 1, "https://api.example.com/v1-proxy/"))
+        self.assertNotIn(b"</script", api_origin_script(None, 1, "/</script>").split(b"</script>")[0])
 
     def test_one_page_origin_passes_the_api_cors_and_no_other(self):
         self._start("k3y")
