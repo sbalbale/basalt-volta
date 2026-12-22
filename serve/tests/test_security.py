@@ -85,12 +85,15 @@ class WebApiUrl(unittest.TestCase):
         self.assertEqual(web_api_url_of("/basalt"), "/basalt/")
         self.assertEqual(web_api_url_of(" https://ai.example.com "), "https://ai.example.com/")
         self.assertEqual(web_api_url_of("http://[::1]:5800/"), "http://[::1]:5800/")
+        self.assertEqual(web_api_url_of("http://10.1.1.107:5800"), "http://10.1.1.107:5800/")
+        self.assertEqual(web_api_url_of("http://my_host.lan./"), "http://my_host.lan./")
 
     def test_what_the_page_cannot_use_or_should_not_show_is_refused(self):
         for bad in ("", "basalt", "//evil.example/", "ftp://h/", "https://", "javascript:alert(1)",
                     "https://u:p@h/", "https://@h/", "https://h/?key=1", "https://h/#k", "/proxy?", "/proxy#",
                     "https://api.invalid:bad", "https://api.invalid:65536/", "https://[::1", "/a b", "/\\evil",
-                    "/a\x00b"):
+                    "/a\x00b", "https://bad|host", "https://bad%host", "https://127.0.0.256",
+                    "https://[fe80::1%25eth0]/", "https://bad..host/", "https://-bad.host/"):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 web_api_url_of(bad)
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hmac
 import ipaddress
+import re
 import socket
 from urllib.parse import urlsplit
 
@@ -141,9 +142,29 @@ def web_api_url_of(value) -> str:
             parts.port                                  # a bad or out-of-range port raises here
         except ValueError:
             raise ValueError(bad) from None
-        if parts.scheme not in ("http", "https") or not parts.hostname:
+        if parts.scheme not in ("http", "https") or not _browser_host(parts.hostname or ""):
             raise ValueError(bad)
     return url if url.endswith("/") else url + "/"
+
+
+_HOST_LABEL_RE = re.compile(r"[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?")
+
+
+def _browser_host(host: str) -> bool:
+    """A host a browser's URL parser takes as written: an IPv6 literal, a dotted IPv4 address, or ASCII labels."""
+    if "%" in host:                                     # a zone or a percent escape: browsers refuse both
+        return False
+    try:
+        if ":" in host:
+            ipaddress.IPv6Address(host)
+            return True
+        if re.fullmatch(r"[0-9.]+", host):
+            ipaddress.IPv4Address(host)
+            return True
+    except ValueError:
+        return False
+    labels = host.removesuffix(".").split(".")
+    return all(len(x) <= 63 and _HOST_LABEL_RE.fullmatch(x) for x in labels)
 
 
 def _name_in(name: str, names) -> bool:

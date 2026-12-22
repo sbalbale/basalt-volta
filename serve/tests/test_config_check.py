@@ -51,6 +51,19 @@ class ConfigCheck(unittest.TestCase):
         self.assertEqual(self.check({"version": 2, "server": {"web-port": 8096, "web-api-url": "/"},
                                      "models": [{"model": "m.basalt"}]}, {"--kv"}), [])
 
+    def test_a_web_api_url_object_is_refused_without_showing_it(self):
+        errors = self.check({"version": 2, "server": {"web-port": 8096, "web-api-url": {"url": "https://u:s3cret@h/"}},
+                             "models": [{"model": "m.basalt"}]}, {"--kv"})
+        self.assertTrue(errors)
+        self.assertNotIn("s3cret", json.dumps(errors))
+
+    def test_a_web_api_url_or_web_host_without_a_web_port_is_an_error(self):
+        for server, why in (({"web-api-url": "/"}, "--web-api-url needs --web-port N"),
+                            ({"web-host": "127.0.0.1"}, "--web-host needs --web-port N"),
+                            ({"port": 8096, "web-port": 8096}, "--web-port must differ from --port")):
+            errors = self.check({"version": 2, "server": server, "models": [{"model": "m.basalt"}]}, {"--kv"})
+            self.assertIn(why, json.dumps(errors), server)
+
     def test_invalid_values_are_named_with_their_flag(self):
         errors = self.check({"version": 2, "server": {"port": "abc"}, "models": [{"model": "m"}]})
         self.assertEqual(errors, [{"path": "--port", "message": "invalid int value: 'abc'"}])

@@ -190,7 +190,9 @@ class SplitListeners(unittest.TestCase):
         self.assertIn(f":{self.api_port}/".encode(), script)
         self.assertNotIn(b"127.0.0.1", script)
         self.assertIn(b'"10.0.0.5"', api_origin_script("10.0.0.5", self.api_port))  # an API on an address of its own
-        self.assertNotIn(b"</script", api_origin_script("</script>", 1).split(b"</script>")[0])
+        broken = api_origin_script("</script><script>alert(1)", 1)
+        self.assertEqual(broken.count(b"</script>"), 1)                               # only its own closing tag
+        self.assertIn(b'"\\u003c/script>\\u003cscript>alert(1)"', broken)
 
     def test_behind_a_proxy_the_page_calls_the_api_url_it_was_given(self):
         self._start("k3y", web_api_url="/")
