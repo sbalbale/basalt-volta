@@ -198,7 +198,7 @@ __device__ __forceinline__ void emit_max(float (&lmax)[NC], const int* bad, int 
 template <int NC>
 __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sw,
                                                     const int8_t* x, const float* xs, float* __restrict__ y, int n_out,
-                                                    const int* __restrict__ k, VScratch* __restrict__ vs) {
+                                                    int ld, const int* __restrict__ k, VScratch* __restrict__ vs) {
     __shared__ __align__(16) int4 sx[kCols][2][i8p::kBlocks];
     __shared__ int off[kCols][2];   // the sum's offsets of the lower and the upper edge: -128 sum x + 3 sum_{x<0|x>0} x
     __shared__ float sa[kCols];
@@ -262,7 +262,7 @@ __global__ void __launch_bounds__(NT) i8p_screen_kernel(const uint8_t* __restric
         }
         if (lane < NC) {
             const float swr = __ldg(sw + row);
-            y[(size_t) lane * n_out + row] = i8_value(4 * c + hi, sal, swr);
+            y[(size_t) lane * ld + row] = i8_value(4 * c + hi, sal, swr);
             const float l = i8_value(4 * c + lo, sal, swr);
 #pragma unroll
             for (int j = 0; j < NC; ++j)
@@ -361,7 +361,7 @@ constexpr int kVoltaScreenD = 2;   // rows a warp walks a group (D - 1 ahead): m
 template <int NC, int D>
 __global__ void __launch_bounds__(NT) i8p_screen_volta_kernel(const uint8_t* __restrict__ w, const float* __restrict__ sw,
                                                           const int8_t* x, const float* xs, float* __restrict__ y,
-                                                          int n_out, const int* __restrict__ k,
+                                                          int n_out, int ld, const int* __restrict__ k,
                                                           VScratch* __restrict__ vs) {
     constexpr int P = VP2<NC>::v;
     static_assert(D * NC * WPB <= NT, "one write-out pass a group");
@@ -461,7 +461,7 @@ __global__ void __launch_bounds__(NT) i8p_screen_volta_kernel(const uint8_t* __r
         __syncthreads();   // group g parked; buffer g ^ 1 was written out before this barrier
         if (od < D) {
             const int i = i0 + od, row = lw0 + ow + i * S;
-            if (i < nmax && row < n_out) y[(size_t) on * n_out + row] = stage[g][od][on][ow];
+            if (i < nmax && row < n_out) y[(size_t) on * ld + row] = stage[g][od][on][ow];
         }
     }
     if (sub_cnt > 0) emit_max<NC>(lmax, bad, lane, vs);
@@ -559,9 +559,9 @@ void launch(const uint8_t* w, const float* sw, Act x, float* y, int n_rows, int 
     if (k != nullptr)
 #ifdef BASALT_VOLTA   // basalt-volta: the same grid (so the same logical warps and chunks), y written whole
         launch_pdl(i8p_screen_volta_kernel<NC, kVoltaScreenD>, dim3((unsigned) screen), dim3(NT), 0, s, w, sw, x.codes,
-                   x.scales, y, n_rows, k, vs);
+                   x.scales, y, n_rows, ld, k, vs);
 #else
-        launch_pdl(i8p_screen_kernel<NC>, dim3((unsigned) screen), dim3(NT), 0, s, w, sw, x.codes, x.scales, y, n_rows, k, vs);
+        launch_pdl(i8p_screen_kernel<NC>, dim3((unsigned) screen), dim3(NT), 0, s, w, sw, x.codes, x.scales, y, n_rows, ld, k, vs);
 #endif
     if ((long long) grid * kListCap < n_rows) grid = (n_rows + kListCap - 1) / kListCap;
     const int per_block = (n_rows + grid - 1) / grid;
@@ -665,6 +665,23 @@ void i8p_head(const void* planes, int n_in, int n_out, const void* x_key, int nc
     check("i8p_head");
 }
 
+void i8p_head_slice(const void* planes, int n_in, int n_out, int n_rows, const void* x_key, int ncols, float* y,
+                    int ld_y, void* stream) {
+    need(i8p_supported(n_in) && n_out > 0 && n_rows > 0 && n_rows <= n_out && ld_y >= n_rows && ncols >= 1 && planes && y,
+         "i8p_head_slice", n_in, n_rows, ncols);
+    const Act x = act_of(x_key, n_in, ncols);
+    const float* sw = row_scales(planes, n_out);
+    if (ncols <= kCols)
+        launch_cols((const uint8_t*) planes, sw, x, y, n_rows, ld_y, nullptr, ncols, nullptr, nullptr,
+                    (cudaStream_t) stream);
+    else {
+        const basalt::prefill::i8::Segment seg{planes, n_rows, y, ld_y, sw, true};
+        basalt::prefill::i8::gemm_segmented(&seg, 1, n_in, w8a8_act(x_key, n_in, ncols), ncols,
+                                            basalt::prefill::i8::Epilogue::Store, stream);
+    }
+    check("i8p_head_slice");
+}
+
 void i8p_head_rows(const void* planes, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_key, int ncols,
                    float* y, void* stream) {
     need(i8p_supported(n_in) && n_out > 0 && n_rows > 0 && ncols >= 1 && ncols <= kCols && planes && ids && y,
@@ -685,6 +702,16 @@ void i8p_vhead(const void* planes, int n_in, int n_out, const void* x_key, int n
     launch_cols((const uint8_t*) planes, row_scales(planes, n_out), act_of(x_key, n_in, ncols), y, n_out, n_out, nullptr,
                 ncols, k, (VScratch*) scratch, (cudaStream_t) stream);
     check("i8p_vhead");
+}
+
+void i8p_vhead_slice(const void* planes, int n_in, int n_out, int n_rows, const void* x_key, int ncols, float* y,
+                     int ld_y, const int* k, void* scratch, void* stream) {
+    need(i8p_supported(n_in) && n_out > 0 && n_rows > 0 && n_rows <= n_out && ld_y >= n_rows &&
+             ncols >= 1 && ncols <= kCols && planes && y && k && scratch,
+         "i8p_vhead_slice", n_in, n_rows, ncols);
+    launch_cols((const uint8_t*) planes, row_scales(planes, n_out), act_of(x_key, n_in, ncols), y, n_rows, ld_y, nullptr,
+                ncols, k, (VScratch*) scratch, (cudaStream_t) stream);
+    check("i8p_vhead_slice");
 }
 
 }  // namespace basalt::kernels

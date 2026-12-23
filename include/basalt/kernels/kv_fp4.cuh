@@ -4,6 +4,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include "volta/volta_compat.cuh"  // basalt-volta
 
 #include <cstdint>
 
@@ -56,17 +57,41 @@ __device__ __forceinline__ uint32_t kv4_group_code(float v, float s) {
     return kv4_e2m1_code(fminf(fmaxf(v / s, -6.0f), 6.0f));
 }
 
-// Eight values from four code bytes (value 2i in byte i's low nibble) and their group's scale byte, as fp16: each value is
-// code x scale, exact in fp32 before the one rounding to fp16.
+// Eight values from four code bytes (value 2i in byte i's low nibble) and their group's scale byte, as fp16: each code
+// times its E4M3 scale is exact in fp16 (no rounding).
 __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte) {
-    const float s = kv4_e4m3_value(scale_byte) * 16384.0f;
-    __half2 h[4];
+    const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_byte, __NV_E4M3).x;
+    const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
+    uint4 out;
+#ifdef BASALT_VOLTA
+    // basalt-volta: no cvt.rn.f16x2.e2m1x2 below sm_100; the exact software decode, then the same f16x2 products
+    const __half2 s2 = *reinterpret_cast<const __half2*>(&sc2);
+    uint32_t t[4];
 #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-        const uint32_t b = (codes >> (8 * e)) & 0xffu;
-        h[e] = __floats2half2_rn(kv4_e2m1_value14(b & 15u) * s, kv4_e2m1_value14(b >> 4) * s);
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t d = ::volta::cvt_f16x2_e2m1x2((codes >> (8 * i)) & 0xffu);
+        const __half2 p = __hmul2(*reinterpret_cast<const __half2*>(&d), s2);
+        t[i] = *reinterpret_cast<const uint32_t*>(&p);
     }
-    return *reinterpret_cast<uint4*>(h);
+    out = make_uint4(t[0], t[1], t[2], t[3]);
+#else
+    asm("{\n"
+        ".reg .b8 b0, b1, b2, b3;\n"
+        ".reg .b32 t0, t1, t2, t3;\n"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "cvt.rn.f16x2.e2m1x2 t0, b0;\n"
+        "cvt.rn.f16x2.e2m1x2 t1, b1;\n"
+        "cvt.rn.f16x2.e2m1x2 t2, b2;\n"
+        "cvt.rn.f16x2.e2m1x2 t3, b3;\n"
+        "mul.rn.f16x2 %0, t0, %5;\n"
+        "mul.rn.f16x2 %1, t1, %5;\n"
+        "mul.rn.f16x2 %2, t2, %5;\n"
+        "mul.rn.f16x2 %3, t3, %5;\n"
+        "}\n"
+        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
+        : "r"(codes), "r"(sc2));
+#endif
+    return out;
 }
 
 // The normalized Hadamard transform of a block's 256 values, one per thread, through shared memory `xs` (256 floats).

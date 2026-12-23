@@ -5,12 +5,67 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 from serve.engine.process import ProcessEngine
 from serve.tests import test_parallel
 
 
 class ParallelSlots(test_parallel.ParallelCase):
+    def _wait_log(self, pred, desc):
+        deadline = time.monotonic() + 10
+        while True:
+            lines = self.log.read_text().splitlines() if self.log.exists() else []
+            if any(len(p) == 4 and pred(p) for p in (line.split() for line in lines)):
+                return
+            if time.monotonic() >= deadline:
+                self.fail(f"timed out waiting for {desc}: {lines}")
+            time.sleep(0.01)
+
+    def _admission_race(self, long_q, short_q):
+        def timed(text):
+            reply = self.chat(text)["choices"][0]["message"]["content"]
+            return reply, time.monotonic()           # when the reply came in
+
+        # The background starts solo. Only send the short request once the long read is beside an active slot.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            bg = pool.submit(self.chat, "background LONGREPLY", max_tokens=60)
+            self._wait_log(lambda p: p[0] == "GEN", "background generation")
+            long_reply = pool.submit(timed, long_q)
+            self._wait_log(lambda p: p[0] == "BGEN" and int(p[2]) > 1000 and int(p[3]) > 0, "long admission")
+            short_reply = timed(short_q)
+            bg.result()
+            return {long_q: long_reply.result(), short_q: short_reply}
+
+    def test_an_admission_gives_way_too(self):
+        """A long admission gives way to a short request while another slot decodes."""
+        self.start(3)
+        long_q, short_q = "long " * 600, "short"
+        res = self._admission_race(long_q, short_q)
+        self.assertEqual(res[long_q][0], "ok, done.")
+        self.assertLess(res[short_q][1], res[long_q][1], res)    # the short reply came in first
+        log = self.log.read_text().splitlines()
+        self.assertTrue(any(x.startswith("YIELD ") for x in log), log)
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_a_silent_admission_gives_way_without_progress_lines(self):
+        """The engine reads a prompt beside the slots' windows and sends no progress line: a short request that
+        arrives meanwhile still gets the engine at the next chunk boundary, and the long read finishes after it."""
+        self.start(3, nopp=True)
+        long_q, short_q = "long " * 600, "short"
+        res = self._admission_race(long_q, short_q)
+        self.assertEqual(res[long_q][0], "ok, done.")
+        self.assertEqual(res[short_q][0], "ok, done.")
+        self.assertLess(res[short_q][1], res[long_q][1], res)    # the short reply came in first
+        log = self.log.read_text().splitlines()
+        yields = [x for x in log if x.startswith("YIELD ")]
+        self.assertEqual(len(yields), 1, log)
+        # the long prompt was sent twice: the part read, then again from the slot that held it
+        longs = [x.split()[2] for x in log if x.startswith("BGEN") and int(x.split()[2]) > 1000]
+        self.assertEqual(len(longs), 2, log)
+        self.assertEqual(longs[0], longs[1])
+        self.assertFalse(any(self.engine.slot_busy))
+
     def test_left_alone_on_a_continuous_engine_it_stays_in_its_slot(self):
         """A continuous engine runs a lone slot's solo window where it is: a request left alone is not stopped and
         admitted again (one BGEN a request)."""
@@ -870,3 +925,23 @@ class SlotHint(unittest.TestCase):
         meet = [0, 90, 0]                           # the unrelated prompt shares 90 tokens with slot 1's conversation
         self.assertEqual(e.pick_slot(meet, 110, prefer=e.slot_hint(second)), 2)   # still the least recently used
         self.assertEqual(e.pick_slot(meet, 110, prefer=e.slot_hint(first)), 1)
+
+    def test_another_sessions_empty_slot_before_displacing_an_idle_conversation(self):
+        e = self.engine(4)
+        for b, owner in enumerate(("old", "old", "live", "live")):
+            e.claim_slot(b, owner)
+        e.slot_busy[3] = True
+        e.slot_held = [0, 0, 200000, 150000]
+        e.slot_used = [2, 1, 3, 4]
+        meet = [0, 0, 7000, 7000]
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 1)
+        self.assertEqual(e.slot_owner[1], "old")
+        self.assertEqual(e.pick_slot(meet, 30000, "live", prefer=2), 2)
+        self.assertEqual(e.pick_slot([0, 0, 200000, 0], 200100, "live"), 2)
+        e.slot_busy[1] = True
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 0)
+        e.slot_held[0] = 16000
+        self.assertEqual(e.pick_slot(meet, 30000, "live"), 2)
+        e.slot_busy[3] = False
+        e.slot_held[0] = e.slot_held[3] = 0
+        self.assertEqual(e.pick_slot([0, 0, 7000, 0], 30000, "live"), 3)

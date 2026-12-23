@@ -85,8 +85,9 @@ __device__ __forceinline__ void cp8(void* dst, const void* src) {
 __device__ __forceinline__ void cp4(void* dst, const void* src) {
     ::volta::cp_async((saddr(dst)), (const void*) (src), 4);
 }
-__device__ __forceinline__ void cp8_zfill(void* dst, const void* src, bool valid) {
-    ::volta::cp_async((saddr(dst)), (const void*) (src), 8, (valid ? 8 : 0));
+template <int BYTES>
+__device__ __forceinline__ void cp_zfill(void* dst, const void* src, bool valid) {
+    ::volta::cp_async((saddr(dst)), (const void*) (src), (BYTES), (valid ? BYTES : 0));
 }
 __device__ __forceinline__ void cp_commit() { ::volta::cp_async_commit(); }
 __device__ __forceinline__ void cp_wait0() { ::volta::cp_async_wait(); }

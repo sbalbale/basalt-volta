@@ -11,7 +11,7 @@ when the defaults raise the penalty with all three of `top_k`, `top_p` and `min_
 | Field | Type, values | What it does |
 | --- | --- | --- |
 | `temperature` | number >= 0 | `0` is greedy. Greedy requests stay exact under every other setting. |
-| `logit_bias` | token IDs mapped to numbers from -100 to 100 | Add a bias before penalties and sampling. `{"123": -100}` bans token 123. On Qwen4 and Flash-Next each request keeps its own map, including when several requests decode together. |
+| `logit_bias` | token IDs mapped to numbers from -100 to 100 | Add a bias before penalties and sampling. `{"123": -100}` bans token 123. On Qwen4, Flash-Next and Gemma 4 each request keeps its own map, including when several requests decode together. |
 | `top_p` | (0, 1] | Keep the smallest set reaching this probability. `1` is off. |
 | `top_k` | integer >= -1 | Keep the K likeliest tokens. `0` or `-1` is off. |
 | `min_p` | [0, 1] | Drop tokens below `min_p` times the top token's probability. |
@@ -40,6 +40,15 @@ budget at the level it names (up to 2048 low, up to 8192 medium, else high; Deep
 `chat_template_kwargs.reasoning_effort`, then `reasoning_effort`, then the level a `reasoning_budget` implies, and last the entry's
 `reasoning-effort` (unset: the template's default). For the token
 cap, `reasoning_budget_tokens` wins over `thinking_budget_tokens`, then `reasoning_budget`, then `thinking.budget_tokens`.
+`chat_template_kwargs.terse` (Qwen4) appends the Qwen Sharp terse block to the last leading client system message (or
+its own system turn after the effort/tools turn when none leads); off by default, `true` asks for it. The server's
+`terse` option (config `"terse": true`, `--terse`) makes it the default for requests that set no `terse` switch.
+Turning it on, or changing it within a conversation, changes the first system turn, so a stored conversation or its
+checkpoint misses once and the prompt is read again.
+
+When the server closes the thinking itself, the usage says why in `reasoning_wrap_up`: `budget` (the token budget was reached) or
+`loop` (a repeated token or code block). It is in `usage.completion_tokens_details` on the chat endpoint, in `usage.output_tokens_details` on
+`/v1/responses` and in `usage` on the Messages endpoint, and is absent when the thinking ended on its own. It adds no text to the reply.
 
 A conversation whose last message is the assistant's own text (no tool calls), with thinking off, is a prefill: the reply goes on
 from that text, as llama.cpp's server and Anthropic's Messages API continue it. With thinking on, or on a template whose thinking
@@ -78,8 +87,8 @@ them, and decode speed stays within a few percent.
   (`[{index, content}]`, each call's tokens as the model wrote them, markup included): the least likely token of a call is where
   the model guessed.
 - **Responses:** `include: ["message.output_text.logprobs"]` with `top_logprobs` fills `output_text.logprobs` and each
-  `response.output_text.delta`; Basalt adds `logprobs` to reasoning and call items (and to `response.reasoning_text.delta` and
-  `response.function_call_arguments.delta`).
+  `response.output_text.delta`; Basalt adds `logprobs` to reasoning and call items (and to the thinking's delta events, `response.reasoning_text.delta`
+  or `response.reasoning_summary_text.delta`, and to `response.function_call_arguments.delta`).
 - **Anthropic Messages** (a Basalt extension; the API has no such field): the same `logprobs` and `top_logprobs`. Each
   `content_block_delta` carries `logprobs`, the entries of its tokens; the message, or else `message_delta`, carries the
   `logprobs` object above.
@@ -150,9 +159,9 @@ asks for, and a request cannot hold both tools and a grammar. Without the flag s
 of tool calls and of `response_format` on the chat APIs is `--grammar`'s.
 
 For tag-delimited tool parameters with one shared value opener, a union of plain text and structured objects accepts
-unquoted text or a schema-checked JSON object. A leading `{` selects the object grammar, even after whitespace;
-a string that starts with a brace can use a quoted JSON string. Other constrained value unions keep their existing
-grammar.
+unquoted text or a schema-checked JSON object. A leading `{` followed by `"` or `}`, ignoring whitespace around the
+brace, selects the object grammar; a string that starts that way can use a quoted JSON string. Other constrained value
+unions keep their existing grammar.
 
 Qwen raw parameter values can contain a literal `</parameter>`. A following parameter or function close makes the tag
 structural even across ASCII whitespace. Unicode spaces such as a nonbreaking space remain part of the value.
