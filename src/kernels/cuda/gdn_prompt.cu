@@ -976,11 +976,18 @@ struct StripeCost {
     double one_ns, full_ns;
 };
 constexpr StripeCost kStripes[] = {{8, 2, 463, 621}, {16, 2, 486, 812}, {32, 2, 530, 912}, {64, 1, 884, 884}};
+#if BASALT_VOLTA   // basalt-volta: see gdn_work_bytes and pick_stripe
+constexpr bool kSliceL2 = false, kStripeRow = false;
+#else
+constexpr bool kSliceL2 = true, kStripeRow = true;
+#endif
 int pick_stripe(int v_heads, int sms, bool bf16) {
     // For 32 BF16 value heads, prefer one 64-column block per SM to a partial second
     // row of 32-column blocks. The paired blocks set the finish time of the whole wave,
     // which the linear interpolation below underestimates.
-    if (bf16 && v_heads == 32 && v_heads * (S / 64) <= sms && sms < v_heads * (S / 32)) return 64;
+    // basalt-volta: not on Volta: 64 blocks leave 16 of the V100's 80 SMs idle, and the cost model's pick is 1.5%
+    // faster over a 17k prefill
+    if (kStripeRow && bf16 && v_heads == 32 && v_heads * (S / 64) <= sms && sms < v_heads * (S / 32)) return 64;
     int best = 64;
     double lowest = 1e300;
     for (const StripeCost& c : kStripes) {
@@ -1031,9 +1038,14 @@ void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate
 
 constexpr int64_t kMaxSliceChunks = 128;
 
+// basalt-volta: Volta's 6 MB L2 holds under the 8-chunk floor of the L2 slicing below, so the slices come out at
+// 128 tokens: 136 launches of each GDN kernel per layer at 17k, each one reloading the recurrent state over short
+// waves (prefill -4.8% against the unsliced recurrence). The Volta build runs the whole chunk as one slice, as
+// before the slicing, and sizes the work for it.
+
 uint64_t gdn_work_bytes(int64_t T, int v_heads) {
     int64_t chunks = (T + CK - 1) / CK;
-    if (chunks > kMaxSliceChunks) chunks = kMaxSliceChunks;
+    if (kSliceL2 && chunks > kMaxSliceChunks) chunks = kMaxSliceChunks;
     const uint64_t kh = (v_heads == 16) ? 8u : 16u;
     return (uint64_t) chunks * (kh * sizeof(QkChunk) + (uint64_t) v_heads * sizeof(Control));
 }
@@ -1075,7 +1087,7 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
             slice_chunks = (slice_chunks / prep_wave) * prep_wave;
         if (slice_chunks < 8) slice_chunks = 8;
         if (slice_chunks > kMaxSliceChunks) slice_chunks = kMaxSliceChunks;
-        const int64_t slice_step = slice_chunks * CK;
+        const int64_t slice_step = kSliceL2 ? slice_chunks * CK : T;   // basalt-volta: one slice (gdn_work_bytes)
         const int stripe = pick_stripe(HV, n, sizeof(In) == 2);
         const bool tp_norm = yq && g_amax_hook != nullptr;
         // On the BF16 entry point without a TP hook, callers consume only the closing norm output (y8/yq/yn16/yh), not
