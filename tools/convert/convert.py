@@ -199,7 +199,7 @@ import qwen4moe_spec as Q4  # noqa: E402
 import tiktoken_tokenizer as TT  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile, ModelWriter  # noqa: E402
 from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, mtp_lost_matrices,  # noqa: E402
-                         mtp_restored, source_record)
+                         mtp_lost_note, mtp_restored, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
                             splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
 from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
@@ -432,6 +432,11 @@ def convert(a) -> None:
                 own_entries[name] = {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
                                      "bytes": size, "offset": 0, "section": section}
             mtp_lost = mtp_lost_matrices(base, base_meta) if base is not None and mtp_gguf is None else []
+            # basalt-volta: the MTP layer is rebuilt from BASE's hc_fp8 section; a BASE whose meta names matrices that
+            # no hc_fp8 section holds leaves the layer out, as upstream does
+            mtp_drop = bool(mtp_lost) and "hc_fp8" not in base.sections
+            if mtp_drop:
+                mtp_lost = []
             if base is not None:
                 prefixes = ("vision/", "dspark/") if mtp_gguf is not None else ("mtp/", "vision/", "dspark/")
                 if mtp_lost:
@@ -441,7 +446,11 @@ def convert(a) -> None:
                           "hc_fp8 (a --one-copy pack): mtp/dense gets them back as BF16 decoded from hc_fp8", flush=True)
                     restored = dict(zip(("mtp/dense", "mtp/dense.index"),
                                         mtp_restored(base, mtp_lost, base_meta["hc_fp8"]["tensors"])))
+                if mtp_drop:
+                    print(mtp_lost_note(a.sections_from), flush=True)
                 for name in base.names():
+                    if mtp_drop and name in MTP_LAYER_SECTIONS:
+                        continue
                     if mtp_lost and name in restored:
                         job.bytes(name, restored[name])
                         continue
@@ -528,6 +537,8 @@ def convert(a) -> None:
                 meta["mtp"] = {**(base_meta.get("mtp") or {}), "restored_from_hc_fp8": {
                     "tensors": mtp_lost, "form": "bf16: E4M3 code x the row's BF16 scale, rounded to BF16 (nearest even), "
                                                  "appended to BASE's mtp/dense"}}
+            if mtp_drop:
+                meta["mtp"] = None   # the MTP layer was left out
             if mtp_gguf is not None:
                 meta["mtp"] = {"source": "gguf", "layers": mtp_ids, "format": "as stored in the GGUF",
                                "sections": list(MTP_LAYER_SECTIONS),
