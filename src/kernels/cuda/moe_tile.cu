@@ -833,7 +833,7 @@ thread_local RowsHint g_rows_hint;
 
 static void volta_gate_up(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, cudaStream_t s) {
     const int words = rows * kHidden / 2;
-    launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
+    launch_pdl(rows_kernel<true>, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
     const NativeExpertLayout L = layout_of(e);
     if (L.n_ff != kFf || L.n_embd != kHidden) {
         layout_gate_up_by_pairs<xt::kNvfp4, kHidden, kFf>(L, e.n_expert, p, xh, h, s);

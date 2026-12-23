@@ -105,8 +105,7 @@ __device__ __forceinline__ void mbar_expect(unsigned long long* b, unsigned byte
 }
 __device__ __forceinline__ void tma_2d(void* dst, const WMap* map, int c0, int c1, unsigned long long* b) {
     // The activation rows feed every output tile. Give the streamed weight codes lower L2 priority.
-    uint64_t policy;
-    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    (void) dst; (void) map; (void) c0; (void) c1; (void) b;   // basalt-volta: no TMA on sm_70 (the callers check tma_ok)
     ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::co */
 }
 __device__ __forceinline__ void bulk_copy(void* dst, const void* src, unsigned bytes, unsigned long long* b) {

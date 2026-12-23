@@ -1,5 +1,6 @@
 // src/kernels/cuda/logprobs.cu - a pick's log probability and its row's likeliest tokens (see the header).
 #include "basalt/kernels/logprobs.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 
 #include <cuda_runtime.h>
 

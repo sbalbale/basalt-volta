@@ -4,6 +4,7 @@
 // other route; the host only says NaN).  Built with CUDA 13.2 or later this checks the direct instruction against the
 // fallback; built with 13.0 or 13.1 both sides are the fallback and the host values check it.  Exit 77 without a GPU.
 #include "basalt/kernels/kv_fp4.cuh"
+#include "volta/volta_compat.cuh"  // basalt-volta
 #include "basalt/kernels/narrow_bf16.cuh"
 
 #include <cuda_fp16.h>
@@ -45,7 +46,7 @@ __global__ void e2m1(unsigned* got, unsigned* alt) {
     bk::e2m1x8_bf16x2_via_f16(e2m1_word(i), t);
     for (int k = 0; k < 4; ++k) {
         unsigned d;
-        asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(t[k]), "r"(bk::e4m3x2_bf16x2_via_f16(s | (s << 8))));
+        (d) = ::volta::mul_bf16x2((uint32_t) (t[k]), (uint32_t) (bk::e4m3x2_bf16x2_via_f16(s | (s << 8))));
         got[4 * i + k] = h[k];
         alt[4 * i + k] = d;
     }

@@ -467,7 +467,11 @@ cudaGraphExec_t keep_graph(bool step_end, int j, const ChainBufs& b, cudaStream_
     np.conditional.type = cudaGraphCondTypeIf;
     np.conditional.size = 1;
     cudaGraphNode_t node = nullptr;
+#if CUDART_VERSION >= 13000
     ck(cudaGraphAddNode(&node, top, &first, nullptr, 1, &np), "conditional");
+#else
+    ck(cudaGraphAddNode(&node, top, &first, 1, &np), "conditional");  // basalt-volta: CUDA 12.x signature
+#endif
     ck(cudaStreamBeginCaptureToGraph(s, np.conditional.phGraph_out[0], nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal),
        "body capture");
     (void) k::mtp_step_end(b.ids, b.row, b.ftok, b.flag, 0, b.probs, b.fp, nullptr, 0, b.th, b.hist, s);

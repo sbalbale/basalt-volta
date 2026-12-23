@@ -3,6 +3,7 @@
 #pragma once
 
 #include "dense_ops_candidates.cuh"
+#include "volta/volta_compat.cuh"  // basalt-volta
 
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/pdl.hpp"

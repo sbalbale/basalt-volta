@@ -18,7 +18,13 @@ const Kernel& nvfp4_swiglu();
 const Kernel& nvfp4_wide(int nt);
 const Kernel& nvfp4_swiglu_wide(int nt, int64_t rows, int64_t K);
 
-template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, bool TM = false> Kernel make_kernel() {
+template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, bool TM_ = false> Kernel make_kernel() {
+#ifdef BASALT_VOLTA
+    constexpr bool TM = false;   // basalt-volta: no TMA on sm_70; the weights come through the cp.async (emulated) stages
+    (void) TM_;
+#else
+    constexpr bool TM = TM_;
+#endif
     using C = Cfg<F, RS, NM, CH, ST>;
     Kernel k;
     if constexpr (TM) k.fn_tm = wgemm_kernel<F, RS, NM, CH, ST, NT, MW, CS, true>;

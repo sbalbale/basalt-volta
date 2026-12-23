@@ -43,6 +43,10 @@ struct Chain {
     // Bijection on 16-byte chunk index [0 .. 32*CH - 1] so both coalesced writes (c*32 + lane) and strided reads
     // (lane*CH + j) hit distinct shared-memory bank groups.
     __device__ static int swz(int idx) { return CH == 8 ? (idx ^ ((idx >> 3) & 7)) : (idx ^ ((idx >> 2) & 7)); }
+#ifdef BASALT_VOLTA
+    // basalt-volta: the 16-byte piece j of lane L's column chunk in the Volta tiles' shared q8 rows (their own layout)
+    __device__ static int chunk_off(int L, int j) { return L * CH * 16 + 16 * (j ^ (CH == 8 ? (L & 7) : ((L >> 1) & 3))); }
+#endif
 };
 static_assert(Chain<4>::K == 2048 && Chain<8>::K == 4096, "chain shapes");
 

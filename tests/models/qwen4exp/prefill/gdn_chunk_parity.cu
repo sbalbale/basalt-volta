@@ -12,6 +12,7 @@
 //   gdn_chunk_parity [seed]          the checks
 //   gdn_chunk_parity --bench         and the timings at T = 4096, 16384 and 32768 (one layer), old and new alternating
 #include "basalt/kernels/gdn_prompt.hpp"
+#include "volta/volta_compat.cuh"  // basalt-volta
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -43,13 +44,13 @@ __device__ __forceinline__ float warp_sum(float v) {
 
 // ------------------------------------------------------------------ the kernel before (verbatim)
 __device__ __forceinline__ void gdn_cp4(float* smem, const float* gmem) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(smem)), "l"(gmem));
+    ::volta::cp_async(((unsigned) __cvta_generic_to_shared(smem)), (const void*) (gmem), 4);
 }
 __device__ __forceinline__ void gdn_cp16(float* smem, const float* gmem) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(smem)), "l"(gmem));
+    ::volta::cp_async(((unsigned) __cvta_generic_to_shared(smem)), (const void*) (gmem), 16);
 }
-__device__ __forceinline__ void gdn_cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void gdn_cp_wait_prev() { asm volatile("cp.async.wait_group 1;\n" ::); }
+__device__ __forceinline__ void gdn_cp_commit() { ::volta::cp_async_commit(); ::volta::cp_async_wait(); }
+__device__ __forceinline__ void gdn_cp_wait_prev() { ::volta::cp_async_commit(); ::volta::cp_async_wait(); }
 constexpr int VPK = HV / HK;
 constexpr int GDN_WC = 16, GDN_WNCB = S / GDN_WC, GDN_WTB = 16;
 __global__ void __launch_bounds__(GDN_WC * 8) gdn_rec_wl_kernel(float* __restrict__ state, const float* __restrict__ h,

@@ -137,7 +137,7 @@ __global__ void __launch_bounds__(256, 2)
             if (idx < 144) {
                 const int pc = idx - k * 9;
                 const bool ok = r >= 0;
-                cp8_zfill(dst_base + k * S::HSTRIDE + pc * 8,
+                cp_zfill<8>(dst_base + k * S::HSTRIDE + pc * 8,
                           src + (ok ? (size_t) r * UNV4_ROWB + pc * 8 : 0), ok);
             }
         }
