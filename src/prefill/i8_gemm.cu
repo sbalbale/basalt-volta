@@ -970,7 +970,7 @@ __global__ void __launch_bounds__(C::NT, C::MINB) volta_hmma_kernel(const __grid
 
 // the products both kernels take: the segments' arguments (dp4a: VBR-row tiles)
 Args volta_args(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, int& tiles,
-                int br) {
+                int br, const float* act_scales) {
     Args p{};
     tiles = 0;
     for (int i = 0; i < nseg; ++i) {
@@ -980,14 +980,15 @@ Args volta_args(const Segment* seg, int nseg, int64_t w_cols, const void* act, i
                     tiles, 0, 0, s.planes ? 1 : 0};
         tiles += (int) (s.rows / br);
     }
-    p.a_scale = plane_scales(const_cast<void*>(act), tokens, w_cols);
+    p.a_scale = act_scales ? act_scales : plane_scales(const_cast<void*>(act), tokens, w_cols);
     p.nseg = nseg;
     p.ntok = (int) tokens;
     p.epi = (int) epi;
     return p;
 }
 constexpr int kHmmaGroup = 8;   // the raster's token tiles a group (BASALT_I8_HGROUP)
-void volta_hmma(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t st) {
+void volta_hmma(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t st,
+                const float* act_scales) {
     static std::atomic<bool> raised[64];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -1000,7 +1001,7 @@ void volta_hmma(const Segment* seg, int nseg, int64_t w_cols, const void* act, i
         raised[dev].store(true, std::memory_order_release);
     }
     int tiles = 0;
-    Args p = volta_args(seg, nseg, w_cols, act, tokens, epi, tiles, HC::BR);
+    Args p = volta_args(seg, nseg, w_cols, act, tokens, epi, tiles, HC::BR, act_scales);
     p.tiles = tiles;
     p.tok_tiles = (int) ((tokens + HC::BT - 1) / HC::BT);
     static const int group = [] {
@@ -1029,7 +1030,8 @@ bool volta_hmma_takes(const Segment* seg, int nseg, int64_t w_cols, int64_t toke
     return 5 * tiles * ((tokens + HC::BT - 1) / HC::BT) >= 3 * (int64_t) sm_count();
 }
 
-void volta_dp4a(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t st) {
+void volta_dp4a(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t st,
+                const float* act_scales) {
     Args p{};
     int tiles = 0;
     for (int i = 0; i < nseg; ++i) {
@@ -1039,7 +1041,7 @@ void volta_dp4a(const Segment* seg, int nseg, int64_t w_cols, const void* act, i
                     tiles, 0, 0, s.planes ? 1 : 0};
         tiles += (int) (s.rows / VBR);
     }
-    p.a_scale = plane_scales(const_cast<void*>(act), tokens, w_cols);
+    p.a_scale = act_scales ? act_scales : plane_scales(const_cast<void*>(act), tokens, w_cols);
     p.nseg = nseg;
     p.ntok = (int) tokens;
     p.epi = (int) epi;
@@ -1047,9 +1049,11 @@ void volta_dp4a(const Segment* seg, int nseg, int64_t w_cols, const void* act, i
     volta_gemm_kernel<<<grid, VNT, 0, st>>>(p, act, w_cols, 0);
     ck("volta gemm");
 }
-void volta_gemm(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t st) {
-    if (volta_hmma_takes(seg, nseg, w_cols, tokens)) return volta_hmma(seg, nseg, w_cols, act, tokens, epi, st);
-    volta_dp4a(seg, nseg, w_cols, act, tokens, epi, st);
+// act_scales: the activations' per-token scales when they are not the plane's own (a token slice of a wider plane)
+void volta_gemm(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t st,
+                const float* act_scales) {
+    if (volta_hmma_takes(seg, nseg, w_cols, tokens)) return volta_hmma(seg, nseg, w_cols, act, tokens, epi, st, act_scales);
+    volta_dp4a(seg, nseg, w_cols, act, tokens, epi, st, act_scales);
 }
 #endif
 
@@ -1175,7 +1179,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     const cudaStream_t st = (cudaStream_t) stream;
 #ifdef BASALT_VOLTA
     (void) ws; (void) ws_bytes;
-    return volta_gemm(seg, nseg, w_cols, act, tokens, epi, st);
+    return volta_gemm(seg, nseg, w_cols, act, tokens, epi, st, act_scales);
 #endif
     int* part = static_cast<int*>(ws);
     Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
